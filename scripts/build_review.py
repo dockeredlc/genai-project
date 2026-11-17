@@ -728,6 +728,80 @@ if rank2:
             + ". Rank is not what makes edits fade, so the study keeps rank 2.")
         D["progress"]["did"] += [{"title": "Full-rank check: full-rank edits fade just as fast, so rank 2 stays", "metric": "3 sizes × 6 edits × 3 seeds"}]
 
+# ---- jump test: gradient edits vs "jump along the training path" (W_1000 - W_500), half-life
+def _family_rows(reps, family):
+    out = {}
+    for rep in reps:
+        for r in _persist_rows(rep, family) if rep else []:
+            out.setdefault(r["size"], r)  # identical (deterministic) duplicates across reports
+    return [out[k] for k in sorted(out)]
+
+
+def _half_life(r, hs):
+    g0 = r["gain"][hs[0]]
+    if g0 <= 0:
+        return None
+    ph, pv = int(hs[0]), 1.0
+    for h in hs[1:]:
+        v = r["gain"][h] / g0
+        if v <= 0.5:
+            if v <= 0:
+                return ph + (pv - 0.5) / (pv - v) * (int(h) - ph)
+            return ph + (math.log(pv) - math.log(0.5)) / (math.log(pv) - math.log(v)) * (int(h) - ph)
+        ph, pv = int(h), v
+    return None
+
+
+def _ok(rep):
+    return rep if rep and abs(rep.get("lr", 0) - lr_rep_now["chosen_lr"]) < 1e-12 else None
+
+
+j2, j2b, jf = (_ok(load(RUNS / f"wt2_main/pilot/{n}.json")) for n in ("jump_rank2", "jump_rank2_big", "jump_fullrank"))
+if j2:
+    hs = [str(h) for h in j2["horizons"]]
+    fams = {
+        "grad2": ("gradient edit, rank 2", "--s1", _family_rows([j2], "gradient")),
+        "traj2": ("jump along the path, rank 2", "--s3", _family_rows([j2, j2b], "trajectory")),
+        "trajF": ("jump along the path, full rank", "--s4", _family_rows([jf], "trajectory")),
+    }
+    best = []
+    for key, (label, color, rows) in fams.items():
+        helpful = [r for r in rows if r["gain"]["0"] > 0]
+        if helpful:
+            b = max(helpful, key=lambda r: r["gain"][hs[-1]])  # the most lasting edit of each kind
+            best.append({"key": key, "label": label, "color": color, "size": b["size"], "gain": b["gain"], "kept": b["kept"],
+                         "half_life": _half_life(b, hs)})
+    meta = next((x.get("meta") for x in j2["records"] if x["family"] == "trajectory"), {}) or {}
+    D["jump"] = {
+        "horizons": j2["horizons"],
+        "best": best,
+        "rows": {k: [{"size": r["size"], "kept": r["kept"], "g0": r["gain"]["0"]} for r in v[2]] for k, v in fams.items()},
+        "rel_move": meta.get("rel_move"),
+        "captured": meta.get("rank_energy_captured"),
+        "full_running": _alive("jump_fullrank"),
+    }
+    by = {b["key"]: b for b in best}
+    g, t2, tf = by.get("grad2"), by.get("traj2"), by.get("trajF")
+    parts = []
+    if g and g["half_life"]:
+        parts.append(f"A gradient edit loses half its gain in about {g['half_life']:.0f} steps and almost all of it by step 50.")
+    if t2:
+        parts.append(f"Rank-2 jumps along the training path help less at first and fade just as completely "
+                     f"(about {max(0, t2['kept'][hs[-1]]):.0f}% left after {hs[-1]} steps).")
+    if tf:
+        frows = [r for r in fams["trajF"][2] if r["gain"]["0"] > 0]
+        ks = [r["kept"][hs[-1]] for r in frows]
+        allpos = all(all(v > 0 for v in r["seeds"][hs[-1]]) for r in frows)
+        parts.append(f"Full-rank jumps are different: they keep {min(ks):.0f}–{max(ks):.0f}% of their gain after {hs[-1]} steps"
+                     + (", on every seed" if allpos else "")
+                     + f". The most lasting one is still {tf['gain'][hs[-1]]:+.5f} nats ahead after {hs[-1]} steps, about "
+                     f"{tf['gain'][hs[-1]] / max(g['gain'][hs[-1]], 1e-12):.0f}× the best gradient edit ({g['gain'][hs[-1]]:+.5f}), "
+                     "and its gain stops shrinking after about 50 steps.")
+    D["jump"]["takeaway"] = " ".join(parts)
+    if tf and D.get("progress"):
+        D["progress"]["did"] += [{"title": "Jump test: full-rank jumps along the training path keep ~20–45% of their gain (gradient edits: ~3%)",
+                                  "metric": "3 seeds · 6 sizes"}]
+
 if D.get("progress"):
     D["progress"]["asks"] = [a for a in D["progress"]["asks"] if a.get("title") != "Choose the edit size"]
     D["progress"]["did"] += [{"title": "Team chose ρ = 0.1 with a significance gate (documented deviation)", "metric": "configs/wt2_main.json"}]

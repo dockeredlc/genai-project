@@ -54,6 +54,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lr", type=float, default=None, help="use the AdamW pilot runs at this lr (default: config lr)")
     p.add_argument("--harm-tolerance", type=float, default=0.0)
     p.add_argument("--report-name", default="rho_report", help="output file stem under <study>/pilot/ (for ablations)")
+    p.add_argument("--families", default="random,gradient", help="edit families: random, gradient, trajectory")
+    p.add_argument("--horizons", default=None, help="comma-separated steps after the edit, e.g. 0,10,25,50,100,250")
+    p.add_argument("--prev-step", type=int, default=None, help="trajectory edits: earlier snapshot step (default calib_step - 500)")
 
     p = sub.add_parser("freeze", help="freeze the protocol (config, prompts, tools, code, data) before evaluation seeds")
     _common(p)
@@ -143,7 +146,10 @@ def main(argv: list[str] | None = None) -> int:
             lr=args.lr,
             out_root=args.out_root,
             harm_tolerance=args.harm_tolerance,
+            horizons=[int(x) for x in args.horizons.split(",")] if args.horizons else None,
             report_name=args.report_name,
+            families=tuple(args.families.split(",")),
+            prev_step=args.prev_step,
         )
         _print({k: v for k, v in rep.items() if k != "records"})
     elif args.cmd == "freeze":

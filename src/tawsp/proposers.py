@@ -255,6 +255,9 @@ class ReplayProposer(Proposer):
 # --------------------------------------------------------------------------- editor (LLM / scripted)
 
 
+LLM_BACKENDS = ("claude", "claude_code")
+
+
 class EditorProposer(Proposer):
     """Runs an editor (Claude or the scripted stand-in) through the restricted workspace."""
 
@@ -263,8 +266,8 @@ class EditorProposer(Proposer):
 
         self.backend = backend
         self.editor = make_editor(backend, cfg)
-        self.name = "llm" if backend == "claude" else backend
-        self.is_llm = backend == "claude"
+        self.is_llm = backend in LLM_BACKENDS
+        self.name = "llm" if self.is_llm else backend
         if self.is_llm:
             self.editor.preflight()  # fail before training, not at the first round
 

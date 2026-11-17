@@ -10,6 +10,10 @@ def make_editor(backend: str, cfg: Any, client: Any | None = None) -> Any:
         from .claude import ClaudeEditor
 
         return ClaudeEditor(cfg, client=client)
+    if backend == "claude_code":
+        from .claude_code import ClaudeCodeEditor
+
+        return ClaudeCodeEditor(cfg)
     if backend == "scripted":
         from .scripted import ScriptedEditor
 

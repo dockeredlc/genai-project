@@ -30,8 +30,8 @@ from .config import Config
 from .data import Corpus
 from .evaluate import evaluate
 from .experiments import _setup, run_dir_for, run_policy, study_root
-from .patches import apply_patch, current_weights, verify_applied_difference
-from .proposers import GradientProposer, RandomProposer, RoundContext
+from .patches import MatrixEdit, Patch, apply_patch, current_weights, verify_applied_difference
+from .proposers import GradientProposer, RandomProposer, RoundContext, _rank_r_direction
 from .selection import select_index
 from .trainer import Trainer
 from .utils import read_json, write_json
@@ -71,6 +71,36 @@ def pilot_lr(
     return report
 
 
+def trajectory_patches(cfg: Config, W_now: dict[str, np.ndarray], W_prev: dict[str, np.ndarray], step: int) -> list[Patch]:
+    """'Jump along the path': extrapolate the recent training trajectory W_now - W_prev.
+
+    Same constraints and presets as the gradient control: the ``max_matrices`` matrices
+    that moved most (relative to their norm), the rank-``max_rank`` truncation of each
+    matrix's movement, scaled to ``magnitudes`` x the cap. The jump continues in the
+    direction training was already going, i.e. along its slow, consistent directions.
+    """
+    e = cfg.edit
+    move = {n: W_now[n] - W_prev[n] for n in W_now}
+    rel = {n: float(np.linalg.norm(move[n]) / max(np.linalg.norm(W_now[n]), 1e-30)) for n in move}
+    top = sorted(rel, key=lambda n: -rel[n])[: e.max_matrices]
+    unit, captured = {}, {}
+    for n in top:
+        D = _rank_r_direction(move[n], e.max_rank)
+        captured[n] = float(np.linalg.norm(D) ** 2 / max(np.linalg.norm(move[n]) ** 2, 1e-30))
+        unit[n] = D / max(np.linalg.norm(D), 1e-30)
+    patches = []
+    for k, frac in enumerate(e.magnitudes[: e.max_candidates]):
+        edits = []
+        for n in top:
+            D = unit[n] * (frac * e.rho * np.linalg.norm(W_now[n]) * (1 - 1e-12))
+            U, S, Vt = np.linalg.svd(D, full_matrices=False)
+            r = e.max_rank
+            edits.append(MatrixEdit(n, U[:, :r] * S[:r], Vt[:r]))
+        patches.append(Patch(edits, source="trajectory", patch_id=f"trajectory-s{step}-{k}",
+                             meta={"fraction": float(frac), "rel_move": {n: rel[n] for n in top}, "rank_energy_captured": captured}))
+    return patches
+
+
 def pilot_rho(
     cfg: Config,
     seeds: list[int] | None = None,
@@ -83,6 +113,8 @@ def pilot_rho(
     harm_tolerance: float = 0.0,
     corpus: Corpus | None = None,
     report_name: str = "rho_report",
+    families: tuple[str, ...] = ("random", "gradient"),
+    prev_step: int | None = None,
 ) -> dict[str, Any]:
     seeds = seeds or cfg.study.pilot_seeds
     rhos = rhos or cfg.study.rho_grid
@@ -104,6 +136,16 @@ def pilot_rho(
         else:
             trainer.run_steps(t)
         s_t = trainer.snapshot()
+        W_prev = None
+        if "trajectory" in families:
+            ps = prev_step if prev_step is not None else t - 500
+            snap_prev = run_dir_for(base_cfg, "adamw", seed, out_root) / "snapshots" / f"step_{ps}.pt"
+            if not snap_prev.exists():
+                raise FileNotFoundError(f"trajectory edits need the step-{ps} snapshot: {snap_prev}")
+            tp = Trainer(base_cfg, corpus, seed, dev, Ledger())
+            tp.load(snap_prev)
+            W_prev = current_weights(tp.model)
+            del tp
 
         def trajectory() -> dict[int, float]:
             out = {u: float("nan") for u in horizons}
@@ -124,9 +166,14 @@ def pilot_rho(
             c.edit.rho = float(rho)
             trainer.restore(s_t)
             ctx = RoundContext(trainer, c, t, 0, 1, max(horizons), [], None, tag="pilot")
-            pool = [("random", p) for p in RandomProposer().propose(ctx).patches]
-            pool += [("gradient", p) for p in GradientProposer().propose(ctx).patches]
             W = current_weights(trainer.model)
+            pool = []
+            if "random" in families:
+                pool += [("random", p) for p in RandomProposer().propose(ctx).patches]
+            if "gradient" in families:
+                pool += [("gradient", p) for p in GradientProposer().propose(ctx).patches]
+            if "trajectory" in families:
+                pool += [("trajectory", p) for p in trajectory_patches(c, W, W_prev, t)]
             for family, patch in pool:
                 trainer.restore(s_t)
                 apply_patch(trainer.model, patch)
@@ -142,6 +189,7 @@ def pilot_rho(
                         "family": family,
                         "patch_id": patch.patch_id,
                         "fraction": patch.meta.get("fraction"),
+                        "meta": {k: v for k, v in patch.meta.items() if k in ("rel_move", "rank_energy_captured", "rel_grad_norm")},
                         "matrices": patch.matrices,
                         "nll": {str(u): traj[u] for u in horizons},
                         "delta": {str(u): traj[u] - noop[seed][u] for u in horizons},
@@ -154,6 +202,7 @@ def pilot_rho(
     report["calib_step"] = t
     report["lr"] = base_cfg.optim.lr
     report["max_rank"] = cfg.edit.max_rank
+    report["families"] = list(families)
     write_json(study_root(cfg, out_root) / "pilot" / f"{report_name}.json", report)
     return report
 
@@ -181,7 +230,7 @@ def summarize_rho(
             # a diverged branch is the worst possible outcome: count it as +inf harm, never drop it silently
             row[f"mean_delta_u{u}"] = float(np.nan_to_num(d, nan=np.inf).mean()) if len(d) else None
             row[f"mean_abs_delta_u{u}"] = float(np.abs(np.nan_to_num(d, nan=np.inf)).mean()) if len(d) else None
-            for fam in ("random", "gradient"):
+            for fam in ("random", "gradient", "trajectory"):
                 df = np.array([r["delta"][str(u)] for r in rs if r["family"] == fam], dtype=float)
                 row[f"{fam}_mean_delta_u{u}"] = float(np.nan_to_num(df, nan=np.inf).mean()) if len(df) else None
         # gated variant: per seed, apply the lookahead gate (u = gate_h) to the pooled candidates

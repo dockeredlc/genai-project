@@ -105,7 +105,7 @@ class EditConfig:
 
 @dataclass
 class EditorConfig:
-    backend: str = "claude"  # claude | scripted | replay
+    backend: str = "claude"  # claude (API) | claude_code (headless Claude Code, subscription) | scripted | replay
     model: str = "claude-opus-5-5"
     effort: str = "high"
     max_tokens: int = 64000
@@ -130,6 +130,8 @@ class EditorConfig:
     price_cache_write: float = 5.0
     price_cache_read: float = 0.20
     replay_dir: str | None = None  # for backend == "replay"
+    claude_code_bin: str = "claude"  # for backend == "claude_code"
+    claude_code_timeout_s: float = 2700.0  # per round
 
 
 @dataclass
@@ -177,6 +179,8 @@ class Config:
         "editor.price_output",
         "editor.price_cache_write",
         "editor.price_cache_read",
+        "editor.claude_code_bin",
+        "editor.claude_code_timeout_s",
     )
 
     def hash(self, exclude: tuple[str, ...] = NON_RECIPE) -> str:
