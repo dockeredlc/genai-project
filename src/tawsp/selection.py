@@ -1,0 +1,237 @@
+"""One editing round: propose, branch, continue, select (proposal Eq. 2).
+
+    D_t = {0, d_1, d_2, d_3}
+    d*_{t,h} = argmin_{d in D_t} L_sel( U_h(theta_t + d, s_t) ),   ties -> no-op
+
+Each candidate branch starts from the *same* full training state s_t (weights,
+AdamW moments and step counts, schedule and sampler position, RNG). Branches
+receive identical minibatches and dropout masks because both are pure functions of
+``(seed, step)``. The selected branch's complete state after its h-step
+continuation is retained, and those h updates count toward the budget T (moved
+from ``rejected_branch_step`` to ``main_step`` in the ledger).
+
+Diagnostics recorded in every round (never used for selection): selection-set NLL
+at u=0 for lookahead runs, which shows what immediate selection would have chosen
+from the same pool, and audit-set NLL at u=0 and u=h, which gives G(0) and G(h).
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+from .accounting import Bucket, Ledger
+from .config import Config
+from .data import EvalSet
+from .evaluate import evaluate, paired_improvement
+from .patches import Patch, apply_patch, check_patch, current_weights, save_patches, verify_applied_difference
+from .proposers import Proposer, RoundContext
+from .trainer import Trainer, states_equal
+from .utils import write_json
+
+
+def _bucket_copy(ledger: Ledger, cat: str) -> Bucket:
+    b = ledger.buckets[cat]
+    return Bucket(b.count, b.tokens, b.token_passes, b.seconds)
+
+
+def select_index(scores: list[float], tie_margin: float = 0.0, eligible: list[bool] | None = None) -> int:
+    """argmin with ties (and near-ties within ``tie_margin``) resolved toward the no-op at index 0.
+
+    ``eligible[i] = False`` removes edit i from consideration (used by the optional
+    significance gate); index 0 (no-op) is always eligible.
+    """
+    best = 0
+    for i in range(1, len(scores)):
+        if eligible is not None and not eligible[i]:
+            continue
+        if scores[i] < scores[0] - tie_margin and scores[i] < scores[best]:
+            best = i
+    return best
+
+
+def _significance(blocks: list[dict[str, Any]], z: float, margin: float) -> tuple[list[dict[str, float]], list[bool]]:
+    stats_, ok = [], []
+    for i, b in enumerate(blocks):
+        if i == 0:
+            stats_.append({})
+            ok.append(True)
+            continue
+        imp, se = paired_improvement(blocks[0], b)
+        stats_.append({"improvement": imp, "improvement_se": se, "improvement_z": imp / se if se > 0 else float("inf")})
+        ok.append(z <= 0 or imp > max(margin, z * se))
+    return stats_, ok
+
+
+def run_round(
+    trainer: Trainer,
+    proposer: Proposer,
+    cfg: Config,
+    evals: dict[str, EvalSet],
+    horizon: int,
+    round_index: int,
+    rounds_total: int,
+    history: list[dict[str, Any]],
+    archive_dir: Path | None = None,
+    tag: str = "",
+) -> dict[str, Any]:
+    ledger = trainer.ledger
+    ecfg = cfg.edit
+    t = trainer.step
+    bs = cfg.train.eval_batch_size
+    dev = trainer.device
+    s_t = trainer.snapshot()
+    weights_t = current_weights(trainer.model)
+    if archive_dir is not None:
+        archive_dir.mkdir(parents=True, exist_ok=True)
+
+    ctx = RoundContext(trainer, cfg, t, round_index, rounds_total, horizon, list(history), archive_dir, tag)
+    proposal = proposer.propose(ctx)
+    if not states_equal(s_t, trainer.snapshot()):
+        raise RuntimeError(f"proposer '{proposer.name}' modified the trainer state")
+
+    # defense in depth: re-check admissibility against theta_t and cap the pool size
+    candidates: list[Patch] = [Patch.noop()]
+    rejected: list[dict[str, Any]] = []
+    for p in proposal.patches:
+        chk = check_patch(p, weights_t, ecfg)
+        if p.is_noop:
+            continue
+        if not chk.ok or len(candidates) > ecfg.max_candidates:
+            rejected.append({"patch_id": p.patch_id, "reason": chk.message() if not chk.ok else "pool size cap"})
+            continue
+        p.meta.setdefault("norms", chk.norms)
+        candidates.append(p)
+    if archive_dir is not None:
+        save_patches(archive_dir / "proposals", candidates[1:])
+
+    results: list[dict[str, Any]] = []
+    blocks_u0: dict[int, dict[str, Any]] = {}
+    blocks_crit: dict[int, dict[str, Any]] = {}
+    branch_states: dict[int, Any] = {}
+    branch_costs: dict[int, Bucket] = {}
+    for i, cand in enumerate(candidates):
+        trainer.restore(s_t)
+        apply_patch(trainer.model, cand)
+        after = {k: v.detach().cpu() for k, v in trainer.model.state_dict().items()}
+        problems = verify_applied_difference(s_t.model, after, cand, trainer.model, ecfg, weights_t)
+        res: dict[str, Any] = {
+            "index": i,
+            **cand.summary(weights_t),
+            "verify_problems": problems,
+        }
+        if problems:
+            res["excluded"] = True
+            results.append(res)
+            continue
+        try:
+            cat0 = "selection_eval" if horizon == 0 else "candidate_audit_eval"
+            ev0 = evaluate(trainer.model, evals["selection"], bs, dev, ledger, cat0, per_block=True)
+            blocks_u0[i] = ev0
+            res["sel_nll_u0"] = ev0["nll"]
+            if ecfg.record_candidate_audit:
+                res["audit_nll_u0"] = evaluate(trainer.model, evals["audit"], bs, dev, ledger, "candidate_audit_eval")["nll"]
+            if horizon > 0:
+                before = _bucket_copy(ledger, "rejected_branch_step")
+                try:
+                    trainer.run_steps(horizon, category="rejected_branch_step")
+                finally:  # count the branch's compute even if it diverged
+                    after_b = ledger.buckets["rejected_branch_step"]
+                    branch_costs[i] = Bucket(
+                        after_b.count - before.count,
+                        after_b.tokens - before.tokens,
+                        after_b.token_passes - before.token_passes,
+                        after_b.seconds - before.seconds,
+                    )
+                evh = evaluate(trainer.model, evals["selection"], bs, dev, ledger, "selection_eval", per_block=True)
+                blocks_crit[i] = evh
+                res["sel_nll_uh"] = evh["nll"]
+                if ecfg.record_candidate_audit:
+                    res["audit_nll_uh"] = evaluate(trainer.model, evals["audit"], bs, dev, ledger, "candidate_audit_eval")["nll"]
+                res["criterion"] = res["sel_nll_uh"]
+            else:
+                res["criterion"] = res["sel_nll_u0"]
+                blocks_crit[i] = ev0
+            if not math.isfinite(res["criterion"]):
+                raise FloatingPointError("non-finite selection NLL")
+            if horizon > 0:
+                branch_states[i] = trainer.snapshot()
+        except FloatingPointError as e:
+            if i == 0:  # the no-op itself diverged: a genuine training failure, not a bad edit
+                raise
+            res["excluded"] = True
+            res["diverged"] = str(e)
+        results.append(res)
+
+    valid = [r for r in results if not r.get("excluded")]
+    # paired standard errors of each edit's improvement over the no-op (recorded always;
+    # gate only when edit.tie_z > 0)
+    sig, eligible = _significance([blocks_crit[r["index"]] for r in valid], ecfg.tie_z, ecfg.tie_margin)
+    for r, st in zip(valid, sig):
+        r.update(st)
+    best_pos = select_index([r["criterion"] for r in valid], ecfg.tie_margin, eligible)
+    winner_idx = valid[best_pos]["index"]
+    winner = candidates[winner_idx]
+    # counterfactual: what immediate selection would choose from the same pool (diagnostic)
+    sig0, elig0 = _significance([blocks_u0[r["index"]] for r in valid], ecfg.tie_z, ecfg.tie_margin)
+    for r, st in zip(valid, sig0):
+        if st:
+            r["improvement_z_u0"] = st["improvement_z"]
+    imm_choice = valid[select_index([r["sel_nll_u0"] for r in valid], ecfg.tie_margin, elig0)]["index"]
+
+    if horizon > 0:
+        trainer.restore(branch_states[winner_idx])
+        c = branch_costs[winner_idx]
+        ledger.move("rejected_branch_step", "main_step", count=c.count, tokens=c.tokens, passes=c.token_passes, seconds=c.seconds)
+    else:
+        trainer.restore(s_t)
+        apply_patch(trainer.model, winner)
+    assert trainer.step == t + horizon
+
+    noop = results[0]
+    for r in results:
+        if r.get("excluded"):
+            continue
+        r["G_audit_u0"] = (noop.get("audit_nll_u0", float("nan")) - r.get("audit_nll_u0", float("nan")))
+        if horizon > 0:
+            r["G_audit_uh"] = noop.get("audit_nll_uh", float("nan")) - r.get("audit_nll_uh", float("nan"))
+        r["selected"] = r["index"] == winner_idx
+
+    record = {
+        "step": t,
+        "round_index": round_index,
+        "horizon": horizon,
+        "proposer": proposer.name,
+        "n_proposed": len(proposal.patches),
+        "n_candidates": len(candidates) - 1,
+        "rejected_by_harness": rejected,
+        "winner_index": winner_idx,
+        "accepted_edit": not winner.is_noop,
+        "winner": winner.summary(weights_t),
+        "immediate_choice_same_pool": imm_choice,
+        "candidates": results,
+        "proposal_cost": proposal.cost,
+        "proposal_info": proposal.info,
+        "attempts": proposal.attempts,
+    }
+    if archive_dir is not None:
+        write_json(archive_dir / "round.json", record)
+    return record
+
+
+def history_entry(record: dict[str, Any], reveal: bool = True) -> dict[str, Any]:
+    """What the editor may learn about past rounds: which edit (if any) was kept - no held-out scores.
+
+    With ``reveal=False`` (``editor.reveal_kept_edit``) only the step and pool size are shared.
+    """
+    if not reveal:
+        return {"step": record["step"], "n_candidates": record["n_candidates"], "accepted": "not disclosed"}
+    if not record["accepted_edit"]:
+        return {"step": record["step"], "accepted": None, "n_candidates": record["n_candidates"]}
+    w = record["winner"]
+    return {
+        "step": record["step"],
+        "n_candidates": record["n_candidates"],
+        "accepted": {"matrices": w.get("matrices", []), "rationale": w.get("rationale"), "source": w.get("source")},
+    }

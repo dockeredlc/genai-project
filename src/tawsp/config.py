@@ -1,0 +1,284 @@
+"""Typed experiment configuration.
+
+All defaults reproduce the proposal (Sec. 2 & 4). JSON files in ``configs/`` only
+override what differs. ``Config.hash()`` is the canonical recipe fingerprint used
+when freezing the protocol before evaluation seeds are run.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from pathlib import Path
+from typing import Any
+
+from .utils import sha256_json
+
+
+@dataclass
+class DataConfig:
+    # "wikitext-2-raw-v1" (main study) or "wikitext-103-raw-v1" (NiNo replication)
+    dataset: str = "wikitext-2-raw-v1"
+    context: int = 256
+    # "articles": article-aware pipeline (validation split into selection/audit articles)
+    # "nino":     byte-for-byte replica of HF run_clm_no_trainer preprocessing used by NiNo
+    pipeline: str = "articles"
+    # "continuous": batch k = samples [kB, (k+1)B) of concatenated epoch permutations
+    # "epoch":      DataLoader(shuffle=True, drop_last=False) semantics (partial last batch)
+    sampler: str = "continuous"
+    split_salt: str = "tawsp-valsplit-v1"
+    cache_dir: str = "data_cache"
+    # Pinned upstream revisions (Hugging Face commit SHAs) for reproducible downloads.
+    dataset_revision: str = "b08601e04326c79dfdd32d625aee71d232d685c3"
+    tokenizer_revision: str = "607a30d783dfa663caf39e06633721c8d4cfcd7e"
+
+
+@dataclass
+class ModelConfig:
+    """GPT-2-style student; defaults = NiNo Wiki/3-64 (HF GPT2Config with n_embd=64...)."""
+
+    vocab_size: int = 50257
+    n_positions: int = 1024
+    d_model: int = 64
+    n_layer: int = 3
+    n_head: int = 4
+    d_mlp: int = 256
+    dropout: float = 0.1
+    layer_norm_eps: float = 1e-5
+    init_std: float = 0.02
+
+
+@dataclass
+class OptimConfig:
+    lr: float = 2e-4
+    weight_decay: float = 1e-2
+    beta1: float = 0.9
+    beta2: float = 0.999
+    eps: float = 1e-8
+    schedule: str = "constant"  # NiNo default (--lr_scheduler_type constant)
+    warmup_steps: int = 0
+    # NiNo's exact substring rule. With GPT-2 parameter names ("ln_1.weight") the
+    # second pattern never matches, so LayerNorm gains *are* decayed - kept on purpose.
+    no_decay: list[str] = field(default_factory=lambda: ["bias", "layer_norm.weight"])
+    grad_clip: float = 0.0  # 0 disables (NiNo does not clip)
+
+
+@dataclass
+class TrainConfig:
+    total_steps: int = 2000  # T
+    batch_size: int = 32  # effective batch
+    micro_batch_size: int = 16  # gradient accumulation chunk (memory only; same math)
+    eval_batch_size: int = 16
+    eval_every: int = 50  # trajectory resolution (diagnostic; never used for decisions)
+    snapshot_steps: list[int] = field(default_factory=lambda: [500, 1000, 1500])
+    # Full-state snapshots (weights + AdamW, ~41 MB each) are kept for these conditions:
+    # AdamW's feed Experiment B and the rho pilot; the LLM runs' allow offline re-analysis.
+    snapshot_conditions: list[str] = field(default_factory=lambda: ["adamw", "tawsp", "immediate_wsp"])
+    device: str = "auto"
+    deterministic: bool = True
+    log_every: int = 50
+
+
+@dataclass
+class EditConfig:
+    rho: float = 0.01  # edit-size cap, ||dW||_F <= rho ||W||_F (pilot-calibrated)
+    max_rank: int = 2
+    max_matrices: int = 2
+    max_candidates: int = 3
+    rounds: list[int] = field(default_factory=lambda: [500, 1000, 1500])
+    horizon: int = 50  # h for lookahead conditions (immediate conditions use 0)
+    inspection_budget: int = 20
+    probe_budget: int = 8  # training-probe forward batches per round
+    probe_batch_size: int = 32
+    read_max_elements: int = 1024  # per read_matrix call
+    # Magnitude presets (fractions of the cap) shared by the random and gradient controls.
+    magnitudes: list[float] = field(default_factory=lambda: [0.25, 0.5, 1.0])
+    gradient_direction: str = "grad"  # "grad" (proposal) or "adam" (preconditioned ablation)
+    gradient_batches: int = 1  # probe batches used for the control's extra backward pass
+    tie_margin: float = 0.0  # an edit must beat the no-op by more than this; ties -> no-op
+    # Optional significance gate: additionally require improvement > tie_z * paired SE across
+    # selection-set blocks. 0 reproduces the proposal's exact argmin (the default).
+    tie_z: float = 0.0
+    record_candidate_audit: bool = True  # diagnostic audit evals of every branch
+
+
+@dataclass
+class EditorConfig:
+    backend: str = "claude"  # claude | scripted | replay
+    model: str = "claude-opus-5-5"
+    effort: str = "high"
+    max_tokens: int = 64000
+    max_turns: int = 40
+    max_nudges: int = 1
+    thinking_display: str = "summarized"  # archive readable reasoning summaries
+    # Server-side refusal fallback. Any turn served by a fallback model is flagged in
+    # the archive so analysis can exclude it; set to null for a strictly fixed editor.
+    fallbacks: str | None = "default"
+    request_timeout_s: float = 900.0
+    max_retries: int = 4  # SDK-level retries per request
+    api_retries: int = 6  # additional retries with exponential backoff for 429/5xx/529/connection errors
+    api_backoff_s: float = 30.0
+    # Off by default: tool inputs are small, and the client-side JSON-retry path of eager
+    # streaming loses the failed attempt's usage record (API cost is a reported metric).
+    eager_input_streaming: bool = False
+    # Tell the editor which edit (if any) was kept in earlier rounds (no held-out scores either way).
+    reveal_kept_edit: bool = True
+    # USD per million tokens (Claude Opus 5.5 first-party list prices, Nov 2026).
+    price_input: float = 4.0
+    price_output: float = 20.0
+    price_cache_write: float = 5.0
+    price_cache_read: float = 0.20
+    replay_dir: str | None = None  # for backend == "replay"
+
+
+@dataclass
+class StudyConfig:
+    name: str = "wt2_main"
+    out_dir: str = "runs"
+    eval_seeds: list[int] = field(default_factory=lambda: [1, 2, 3, 4, 5])
+    pilot_seeds: list[int] = field(default_factory=lambda: [101, 102, 103])
+    lr_grid: list[float] = field(default_factory=lambda: [1e-4, 2e-4, 4e-4])
+    rho_grid: list[float] = field(default_factory=lambda: [0.01, 0.03, 0.1, 0.3])
+    rho_horizons: list[int] = field(default_factory=lambda: [0, 50, 250])
+    calib_step: int = 1000
+    shared_step: int = 1000
+    shared_randomizations: int = 1  # SVD-preserving random-direction twins per LLM patch
+    shared_train_all: bool = True  # train every candidate to T (superset of "both winners + no-op")
+    # Replication target (NiNo Table 1, Wiki/3-64, AdamW): updates to val ppl 147.
+    target_ppl: float = 147.0
+    nino_reported_steps: int = 13500
+    max_epochs: int = 4
+
+
+@dataclass
+class Config:
+    data: DataConfig = field(default_factory=DataConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+    optim: OptimConfig = field(default_factory=OptimConfig)
+    train: TrainConfig = field(default_factory=TrainConfig)
+    edit: EditConfig = field(default_factory=EditConfig)
+    editor: EditorConfig = field(default_factory=EditorConfig)
+    study: StudyConfig = field(default_factory=StudyConfig)
+
+    # ------------------------------------------------------------------ helpers
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    # Operational knobs that cannot change any result are not part of the recipe fingerprint.
+    NON_RECIPE = (
+        "study.out_dir",
+        "train.device",
+        "editor.request_timeout_s",
+        "editor.max_retries",
+        "editor.api_retries",
+        "editor.api_backoff_s",
+        "editor.price_input",
+        "editor.price_output",
+        "editor.price_cache_write",
+        "editor.price_cache_read",
+    )
+
+    def hash(self, exclude: tuple[str, ...] = NON_RECIPE) -> str:
+        d = self.to_dict()
+        for dotted in exclude:
+            parts = dotted.split(".")
+            cur = d
+            for p in parts[:-1]:
+                cur = cur.get(p, {})
+            cur.pop(parts[-1], None)
+        return sha256_json(d)
+
+    def copy(self) -> "Config":
+        return copy.deepcopy(self)
+
+    def override(self, dotted: str, value: Any) -> "Config":
+        """Set ``a.b`` to ``value`` (JSON-parsed if given as a string)."""
+        parts = dotted.split(".")
+        obj: Any = self
+        for p in parts[:-1]:
+            if not hasattr(obj, p):
+                raise KeyError(f"unknown config section '{p}' in '{dotted}'")
+            obj = getattr(obj, p)
+        leaf = parts[-1]
+        if not is_dataclass(obj) or leaf not in {f.name for f in fields(obj)}:
+            raise KeyError(f"unknown config key '{dotted}'")
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                pass  # plain string
+        setattr(obj, leaf, value)
+        return self
+
+    @staticmethod
+    def from_dict(d: dict[str, Any]) -> "Config":
+        cfg = Config()
+        _merge_into(cfg, d, prefix="")
+        return cfg
+
+    @staticmethod
+    def load(path: str | Path | None, overrides: list[str] | None = None) -> "Config":
+        cfg = Config()
+        if path:
+            with open(path) as f:
+                _merge_into(cfg, json.load(f), prefix="")
+        for item in overrides or []:
+            if "=" not in item:
+                raise ValueError(f"override must look like key=value, got '{item}'")
+            k, v = item.split("=", 1)
+            cfg.override(k.strip(), v.strip())
+        return cfg
+
+
+def _merge_into(obj: Any, d: dict[str, Any], prefix: str) -> None:
+    names = {f.name for f in fields(obj)}
+    for k, v in d.items():
+        if k.startswith("_"):  # comments such as "_note"
+            continue
+        if k not in names:
+            raise KeyError(f"unknown config key '{prefix}{k}'")
+        cur = getattr(obj, k)
+        if is_dataclass(cur) and isinstance(v, dict):
+            _merge_into(cur, v, prefix=f"{prefix}{k}.")
+        else:
+            setattr(obj, k, v)
+
+
+# Conditions of the main experiment (proposal Table 1) plus two pipeline extras.
+CONDITIONS: dict[str, dict[str, Any]] = {
+    "adamw": {"proposer": None, "horizon": None, "desc": "Ordinary AdamW training to the same endpoint."},
+    "immediate_wsp": {"proposer": "llm", "horizon": 0, "desc": "Repeated LLM edits selected at h = 0."},
+    "tawsp": {"proposer": "llm", "horizon": "lookahead", "desc": "Repeated LLM edits selected at h = 50."},
+    "random_lookahead": {
+        "proposer": "random",
+        "horizon": "lookahead",
+        "desc": "Random patches in the same admissible space, same gate and candidate budget.",
+    },
+    "gradient_lookahead": {
+        "proposer": "gradient",
+        "horizon": "lookahead",
+        "desc": "Training-gradient patches projected to the allowed matrices/rank, same gate.",
+    },
+    # Not part of the study: deterministic, non-LLM stand-in that drives the exact same
+    # tool interface. Used to validate the full LLM pipeline without API calls.
+    "scripted_lookahead": {
+        "proposer": "scripted",
+        "horizon": "lookahead",
+        "desc": "Offline heuristic editor through the LLM tool interface (pipeline check only).",
+    },
+    "random_immediate": {
+        "proposer": "random",
+        "horizon": 0,
+        "desc": "Random patches selected at h = 0 (selector ablation without API cost).",
+    },
+}
+
+CORE_CONDITIONS = ["adamw", "immediate_wsp", "tawsp", "random_lookahead", "gradient_lookahead"]
+
+
+def condition_horizon(cfg: Config, condition: str) -> int | None:
+    h = CONDITIONS[condition]["horizon"]
+    if h == "lookahead":
+        return int(cfg.edit.horizon)
+    return h

@@ -1,0 +1,146 @@
+"""Frozen editor prompts. ``PROMPT_VERSION`` + the rendered-text hash are archived per round.
+
+The prompt is identical for the immediate (h = 0) and lookahead (h = 50)
+conditions. It never reveals which selection horizon is in use, so proposals can
+differ between conditions only because the student's trajectory differs.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from ..expr import LANGUAGE_REFERENCE
+from ..utils import sha256_json, sha256_text
+
+if TYPE_CHECKING:
+    from .workspace import EditorWorkspace
+
+PROMPT_VERSION = "tawsp-editor-v1"
+
+SYSTEM_TEMPLATE = """\
+You are the weight editor in a machine-learning experiment on weight-space programming during training. \
+A small GPT-2-style language model (the "student") is being trained from scratch on WikiText-2 with AdamW. \
+At a few fixed points during training you inspect the student and may propose up to {max_candidates} \
+alternative low-rank edits to its weight matrices. You act only through the tools provided.
+
+What happens to your proposals: the harness compares every admissible candidate, and the option of making \
+no edit, on held-out text you never see, and keeps at most one. Training then resumes and continues with \
+AdamW until the final step T. The objective is a better *final* model at step T (lower held-out next-token \
+loss). An edit that looks good immediately but is erased, or turns harmful, after further training is not \
+useful. Proposing nothing is always acceptable: if you have no candidate you believe in, call finish_round.
+
+The student: {n_layer}-layer pre-LayerNorm GPT-2 architecture, d_model={d_model}, {n_head} attention heads \
+of size {head_dim}, MLP width {d_mlp} with GELU (tanh approximation), learned position embeddings, input and \
+output embeddings tied over the 50,257-token GPT-2 vocabulary, dropout {dropout} during training. Each update \
+uses {batch} sequences of {context} tokens; AdamW lr {lr}, betas ({beta1}, {beta2}), weight decay \
+{weight_decay}, {schedule} learning-rate schedule. AdamW's moment estimates are kept (not reset) after an edit.
+
+Editable matrices (y = W x; W is out x in). For each layer i: Li.attn.q, Li.attn.k, Li.attn.v \
+({d_model}x{d_model}; rows h*{head_dim}..h*{head_dim}+{head_dim_m1} belong to head h), Li.attn.o \
+({d_model}x{d_model}; columns grouped by head the same way), Li.mlp.fc ({d_mlp}x{d_model}; row j holds \
+neuron j's input weights), Li.mlp.proj ({d_model}x{d_mlp}; column j holds neuron j's output weights). \
+Embeddings, the output head, biases and LayerNorm parameters are frozen.
+
+An admissible patch edits at most {max_matrices} distinct matrices. For each edited matrix you give factors \
+B (out x r) and A (r x in) with 1 <= r <= {max_rank}; the change is dW = B @ A and must satisfy \
+||dW||_F <= rho * ||W||_F with rho = {rho}, where W is the matrix as it is now. Setting scale_to_cap to \
+f in (0, 1] makes the harness rescale dW to exactly f * rho * ||W||_F, which is the easiest way to respect the \
+cap. Two consequences of these constraints: each matrix may move by at most {rho_pct} of its Frobenius norm, \
+and uniformly rescaling a whole head, neuron block or matrix is NOT low-rank. A low-rank edit changes how the \
+matrix acts on one or two input directions.
+
+Budgets for this round: {inspection} inspection calls (every tool except submit_candidate and finish_round \
+costs one), {probe} training-probe forward batches (activation_stats uses 1; probe_patch uses num_batches), \
+and {attempts} submissions (an invalid submission still uses one). Every tool result reports the remaining \
+budget. The round ends when you call finish_round or use your last submission.
+
+probe_patch reports the training loss of a hypothetical patch against the unpatched model on a few fixed \
+training batches (forward passes only, dropout off). It is a cheap and noisy signal of the patch's immediate \
+effect on training data. It is not the held-out criterion and says nothing directly about the long-run effect.
+
+{language}
+
+Examples:
+- Shrink the top singular direction of L1.mlp.fc by half the cap:
+  {{"matrix": "L1.mlp.fc", "B": "-S[0] * U[:, 0:1]", "A": "Vt[0:1, :]", "scale_to_cap": 0.5}}
+- A rank-2 change built from two singular directions:
+  {{"matrix": "L0.attn.v", "B": "stack_cols(U[:, 0], U[:, 1])", "A": "stack_rows(-Vt[0], 0.5 * Vt[1])", "scale_to_cap": 1.0}}
+- Scale up neuron 17's input weights (rank 1):
+  {{"matrix": "L2.mlp.fc", "B": "basis(d_mlp, 17)", "A": "W[17:18, :]", "scale_to_cap": 0.3}}
+
+Work economically: use what each tool result tells you, and do not spend budget re-reading information you \
+already have. Give each submission a concise rationale (one to three sentences stating the hypothesis). \
+Diverse candidates are more useful than three variants of one idea, but submit only edits you think could \
+genuinely improve the final model."""
+
+
+def render_system_prompt(ws: "EditorWorkspace") -> str:
+    c = ws.cfg
+    hd = c.model.d_model // c.model.n_head
+    return SYSTEM_TEMPLATE.format(
+        max_candidates=c.edit.max_candidates,
+        n_layer=c.model.n_layer,
+        d_model=c.model.d_model,
+        n_head=c.model.n_head,
+        head_dim=hd,
+        head_dim_m1=hd - 1,
+        d_mlp=c.model.d_mlp,
+        dropout=c.model.dropout,
+        batch=c.train.batch_size,
+        context=ws.context_len,
+        lr=f"{c.optim.lr:g}",
+        beta1=c.optim.beta1,
+        beta2=c.optim.beta2,
+        weight_decay=c.optim.weight_decay,
+        schedule=c.optim.schedule,
+        max_matrices=c.edit.max_matrices,
+        max_rank=c.edit.max_rank,
+        rho=f"{c.edit.rho:g}",
+        rho_pct=f"{100 * c.edit.rho:g}%",
+        inspection=c.edit.inspection_budget,
+        probe=c.edit.probe_budget,
+        attempts=c.edit.max_candidates,
+        language=LANGUAGE_REFERENCE,
+    )
+
+
+def render_round_brief(ws: "EditorWorkspace") -> str:
+    ctx = ws.round
+    T = ws.cfg.train.total_steps
+    log = ws.diag["train_log"]
+    trend = ", ".join(f"{e['step']}:{e['loss']:.3f}" for e in log[-8:]) or "n/a"
+    history = ctx.history or []
+    if history:
+        hist_lines = []
+        for h in history:
+            if h.get("accepted") == "not disclosed":
+                hist_lines.append(f"- step {h['step']}: {h.get('n_candidates', 0)} candidate(s) proposed (outcome not disclosed)")
+            elif h.get("accepted") is None:
+                hist_lines.append(f"- step {h['step']}: no edit was kept ({h.get('n_candidates', 0)} candidate(s) proposed)")
+            else:
+                a = h["accepted"]
+                hist_lines.append(
+                    f"- step {h['step']}: kept candidate editing {', '.join(a.get('matrices', []))}"
+                    + (f" - rationale: {a['rationale']}" if a.get("rationale") else "")
+                )
+        hist = "\n".join(hist_lines)
+    else:
+        hist = "none (this is the first round)"
+    return (
+        f"Round {ctx.round_index + 1} of {ctx.rounds_total}. The student has completed {ctx.step} of T = {T} "
+        f"updates; after this round AdamW training continues to step T.\n\n"
+        f"Recent training loss (step:mean loss over the preceding window): {trend}\n\n"
+        f"Previous rounds:\n{hist}\n\n"
+        f"Editable matrices now (cap = rho*||W||_F with rho = {ws.ecfg.rho:g}):\n{ws.overview_table()}\n\n"
+        f"Budgets: {ws.inspection_left} inspection calls, {ws.probe_left} probe batches, {ws.attempts_left} submissions.\n"
+        "Inspect as needed, submit up to "
+        f"{ws.ecfg.max_candidates} candidate patches with submit_candidate, then call finish_round."
+    )
+
+
+def prompt_fingerprint(system_text: str, tools: list[dict[str, Any]]) -> dict[str, str]:
+    return {
+        "prompt_version": PROMPT_VERSION,
+        "system_sha256": sha256_text(system_text),
+        "tools_sha256": sha256_json(tools),
+    }

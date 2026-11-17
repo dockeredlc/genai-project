@@ -1,0 +1,698 @@
+"""Experiment runners.
+
+* :func:`run_policy` - Experiment A: one (condition, seed) training run with repeated
+  editing rounds at ``edit.rounds``.
+* :func:`run_shared` - Experiment B: fork the AdamW checkpoint at t=1000, generate
+  one frozen pool, give the *same* pool to immediate and lookahead selection, and
+  train no-op, pool patches and their SVD-preserving random twins to T.
+* :func:`run_compute_matched` - AdamW continued until its measured student compute
+  equals a reference condition's.
+* :func:`freeze_protocol` / :func:`run_test_eval` - the frozen-protocol workflow
+  (test-set evaluation only after every decision is frozen).
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import time
+import warnings
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from .accounting import Ledger
+from .config import CONDITIONS, Config, condition_horizon
+from .data import Corpus, prepare_corpus
+from .evaluate import evaluate
+from .patches import Patch, apply_patch, check_patch, current_weights, load_patches, save_patches, verify_applied_difference
+from .proposers import RoundContext, make_proposer, svd_randomize
+from .selection import _significance, history_entry, run_round, select_index
+from .trainer import Trainer, TrainState, states_equal
+from .utils import (
+    append_jsonl,
+    atomic_torch_save,
+    code_fingerprint,
+    configure_determinism,
+    env_info,
+    np_rng,
+    read_json,
+    read_jsonl,
+    resolve_device,
+    sha256_file,
+    write_json,
+)
+
+# ----------------------------------------------------------------------------- paths
+
+
+def study_root(cfg: Config, out_root: str | Path | None = None) -> Path:
+    return Path(out_root or cfg.study.out_dir) / cfg.study.name
+
+
+def run_dir_for(cfg: Config, condition: str, seed: int, out_root: str | Path | None = None) -> Path:
+    return study_root(cfg, out_root) / condition / f"seed_{seed}"
+
+
+def _setup(cfg: Config, corpus: Corpus | None, device: torch.device | str | None) -> tuple[Corpus, torch.device]:
+    dev = torch.device(device) if device is not None else resolve_device(cfg.train.device)
+    configure_determinism(cfg.train.deterministic)
+    return (corpus if corpus is not None else prepare_corpus(cfg.data)), dev
+
+
+def _check_protocol(cfg: Config, protocol: dict[str, Any] | None) -> dict[str, Any]:
+    if protocol is None:
+        return {"frozen": False}
+    from .editor.prompts import PROMPT_VERSION, SYSTEM_TEMPLATE
+    from .editor.workspace import TOOL_SPECS
+    from .utils import sha256_json, sha256_text
+
+    problems = []
+    if cfg.hash() != protocol["config_hash"]:
+        problems.append("config hash differs from the frozen protocol")
+    if sha256_text(SYSTEM_TEMPLATE) != protocol["system_template_sha256"] or PROMPT_VERSION != protocol["prompt_version"]:
+        problems.append("editor prompt differs from the frozen protocol")
+    if sha256_json(TOOL_SPECS) != protocol["tool_specs_sha256"]:
+        problems.append("editor tool specs differ from the frozen protocol")
+    if problems:
+        raise RuntimeError("protocol violation: " + "; ".join(problems))
+    code_ok = code_fingerprint() == protocol.get("code_fingerprint")
+    if not code_ok:
+        warnings.warn("code fingerprint differs from the frozen protocol (recorded in the run summary)")
+    return {"frozen": True, "protocol_hash": protocol["protocol_hash"], "code_matches_protocol": code_ok}
+
+
+# ----------------------------------------------------------------------------- Experiment A
+
+
+def _archive(path: Path) -> Path | None:
+    """Move an earlier (partial, stale or forced-over) result aside instead of deleting it."""
+    if not path.exists():
+        return None
+    dest = path.parent / "_archive" / f"{path.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(path), str(dest))
+    return dest
+
+
+def _assert_reusable(summary: dict[str, Any], cfg: Config, protocol: dict[str, Any] | None, where: Path) -> None:
+    """A finished result is reused only if it was produced by this exact recipe (and protocol)."""
+    if summary.get("config_hash") != cfg.hash():
+        raise RuntimeError(
+            f"{where} was produced with a different config (hash {str(summary.get('config_hash'))[:12]} vs "
+            f"{cfg.hash()[:12]}). Re-run with --force (the old result is archived) or use another study.name."
+        )
+    if protocol is not None and (summary.get("protocol") or {}).get("protocol_hash") != protocol["protocol_hash"]:
+        raise RuntimeError(
+            f"{where} was not produced under frozen protocol {protocol['protocol_hash'][:12]}; re-run it with --force."
+        )
+
+
+def _save_resume(path: Path, **blob: Any) -> None:
+    atomic_torch_save(blob, path)
+
+
+def run_policy(
+    cfg: Config,
+    condition: str,
+    seed: int,
+    *,
+    out_root: str | Path | None = None,
+    corpus: Corpus | None = None,
+    device: torch.device | str | None = None,
+    force: bool = False,
+    protocol: dict[str, Any] | None = None,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """One (condition, seed) run.
+
+    Before every editing round a full checkpoint (``resume.pt``: training state,
+    ledger, round history, metrics offset) is written. If a round fails, e.g. on an
+    API outage, calling this again resumes from that checkpoint, and the failed
+    round's partial archive is moved to ``rounds/_failed/``. Student compute of a
+    failed attempt is not counted in the ledger; its editor usage stays in its
+    archived transcript. ``--force`` archives the previous run instead of deleting it.
+    """
+    if condition not in CONDITIONS:
+        raise ValueError(f"unknown condition {condition}; choose from {list(CONDITIONS)}")
+    run_dir = run_dir_for(cfg, condition, seed, out_root)
+    if (run_dir / "summary.json").exists() and not force:
+        summ = read_json(run_dir / "summary.json")
+        _assert_reusable(summ, cfg, protocol, run_dir)
+        if verbose:
+            print(f"[skip] {run_dir} already complete")
+        return summ
+    prot = _check_protocol(cfg, protocol)
+    resume_path = run_dir / "resume.pt"
+    resume: dict[str, Any] | None = None
+    if force:
+        _archive(run_dir)
+    elif run_dir.exists():
+        if resume_path.exists():
+            blob = torch.load(resume_path, map_location="cpu", weights_only=False)
+            if blob.get("config_hash") == cfg.hash() and blob.get("protocol_hash") == prot.get("protocol_hash"):
+                resume = blob
+        if resume is None:
+            _archive(run_dir)  # partial run without a usable checkpoint: keep it, start fresh
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    corpus, dev = _setup(cfg, corpus, device)
+    evals = {k: corpus.evals[k].to(dev) for k in ("selection", "audit")}
+    ledger = Ledger.from_dict(resume["ledger"]) if resume else Ledger()
+    trainer = Trainer(cfg, corpus, seed, dev, ledger)
+    horizon = condition_horizon(cfg, condition)
+    proposer = make_proposer(CONDITIONS[condition]["proposer"], cfg, seed=seed, condition=condition)
+    T = cfg.train.total_steps
+    bs = cfg.train.eval_batch_size
+    write_json(
+        run_dir / "config.json",
+        {"condition": condition, "seed": seed, "config_hash": cfg.hash(), "protocol": prot, "config": cfg.to_dict()},
+    )
+    write_json(run_dir / "env.json", {**env_info(dev), "data_fingerprint": corpus.manifest.get("fingerprint")})
+
+    t_start = time.time() - (float(resume["wall_seconds"]) if resume else 0.0)
+    metrics_path = run_dir / "metrics.jsonl"
+    n_rows = 0
+
+    def log_eval(phase: str) -> dict[str, Any]:
+        nonlocal n_rows
+        sel = evaluate(trainer.model, evals["selection"], bs, dev, ledger, "trajectory_eval")
+        aud = evaluate(trainer.model, evals["audit"], bs, dev, ledger, "trajectory_eval")
+        row = {
+            "step": trainer.step,
+            "phase": phase,
+            "sel_nll": sel["nll"],
+            "audit_nll": aud["nll"],
+            "method_seconds": ledger.method_seconds,
+            "method_token_passes": ledger.method_token_passes,
+            "student_updates": ledger.buckets["main_step"].count + ledger.buckets["rejected_branch_step"].count,
+            "train_loss_recent": float(np.mean(trainer.recent_losses(cfg.train.log_every))) if trainer.recent_losses(1) else None,
+            "wall_seconds": time.time() - t_start,
+        }
+        append_jsonl(metrics_path, row)
+        n_rows += 1
+        return row
+
+    rounds = sorted(r for r in cfg.edit.rounds if 0 < r < T) if proposer is not None else []
+    if resume:
+        trainer.restore(TrainState(**resume["state"]))
+        pending = list(resume["pending"])
+        history = list(resume["history"])
+        round_records = list(resume["round_records"])
+        rows = read_jsonl(metrics_path)[: int(resume["n_metrics_rows"])]
+        metrics_path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        n_rows = len(rows)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for t_ in pending:
+            d = run_dir / "rounds" / f"step_{t_}"
+            if d.exists():
+                (run_dir / "rounds" / "_failed").mkdir(parents=True, exist_ok=True)
+                shutil.move(str(d), str(run_dir / "rounds" / "_failed" / f"step_{t_}-{stamp}"))
+        if verbose:
+            print(f"[{condition} s{seed}] resuming at step {trainer.step} (rounds left: {pending})", flush=True)
+    else:
+        log_eval("init")
+        pending = list(rounds)
+        history = []
+        round_records = []
+    save_snaps = condition in cfg.train.snapshot_conditions
+    while trainer.step < T:
+        while pending and pending[0] < trainer.step:  # a lookahead jumped past a round step
+            skipped = pending.pop(0)
+            round_records.append({"step": skipped, "skipped": True})
+        if pending and trainer.step == pending[0]:
+            t = pending[0]
+            assert proposer is not None and horizon is not None
+            if t + horizon > T:
+                pending.pop(0)
+                round_records.append({"step": t, "skipped": True, "reason": "t + h > T"})
+                continue
+            _save_resume(
+                resume_path,
+                state=trainer.snapshot("cpu").__dict__,
+                ledger=ledger.to_dict(),
+                history=history,
+                round_records=round_records,
+                pending=list(pending),
+                n_metrics_rows=n_rows,
+                wall_seconds=time.time() - t_start,
+                config_hash=cfg.hash(),
+                protocol_hash=prot.get("protocol_hash"),
+            )
+            pending.pop(0)
+            if verbose:
+                print(f"[{condition} s{seed}] round at step {t} (h={horizon}, proposer={proposer.name})", flush=True)
+            rec = run_round(
+                trainer, proposer, cfg, evals, horizon, rounds.index(t), len(rounds), history,
+                archive_dir=run_dir / "rounds" / f"step_{t}", tag=condition,
+            )
+            history.append(history_entry(rec, reveal=cfg.editor.reveal_kept_edit))
+            round_records.append(_compact_round(rec))
+            log_eval("post_round")
+            continue
+        trainer.train_step()
+        if trainer.step % cfg.train.eval_every == 0 and trainer.step < T:  # step T is logged as "final"
+            row = log_eval("train")
+            if verbose and trainer.step % (cfg.train.eval_every * 10) == 0:
+                print(
+                    f"[{condition} s{seed}] step {trainer.step}/{T} sel {row['sel_nll']:.4f} audit {row['audit_nll']:.4f} "
+                    f"({row['wall_seconds']:.0f}s)",
+                    flush=True,
+                )
+        if save_snaps and trainer.step in cfg.train.snapshot_steps:
+            trainer.save(run_dir / "snapshots" / f"step_{trainer.step}.pt", extra={"condition": condition, "seed": seed})
+
+    final_row = log_eval("final")
+    atomic_torch_save({k: v.detach().cpu() for k, v in trainer.model.state_dict().items()}, run_dir / "final_model.pt")
+    if condition == "adamw":
+        trainer.save(run_dir / "final_state.pt", extra={"condition": condition, "seed": seed})
+    accepted = sum(1 for r in round_records if r.get("accepted_edit"))
+    executed = sum(1 for r in round_records if not r.get("skipped"))
+    summary = {
+        "condition": condition,
+        "seed": seed,
+        "config_hash": cfg.hash(),
+        "protocol": prot,
+        "horizon": horizon,
+        "resumed": bool(resume),
+        "final": {
+            "step": trainer.step,
+            "sel_nll": final_row["sel_nll"],
+            "sel_ppl": float(np.exp(final_row["sel_nll"])),
+            "audit_nll": final_row["audit_nll"],
+            "audit_ppl": float(np.exp(final_row["audit_nll"])),
+        },
+        "rounds": round_records,
+        "acceptance": {"rounds": executed, "accepted": accepted, "rate": accepted / executed if executed else None},
+        "ledger": ledger.to_dict(),
+        "wall_seconds": time.time() - t_start,
+    }
+    write_json(run_dir / "summary.json", summary)
+    resume_path.unlink(missing_ok=True)
+    if verbose:
+        print(
+            f"[{condition} s{seed}] done: audit NLL {final_row['audit_nll']:.4f} (ppl {summary['final']['audit_ppl']:.2f}), "
+            f"accepted {accepted}/{executed}, {summary['wall_seconds']:.0f}s",
+            flush=True,
+        )
+    return summary
+
+
+def _compact_round(rec: dict[str, Any]) -> dict[str, Any]:
+    keys = ("index", "patch_id", "source", "matrices", "relative_norms", "sel_nll_u0", "sel_nll_uh", "audit_nll_u0",
+            "audit_nll_uh", "criterion", "G_audit_u0", "G_audit_uh", "selected", "excluded", "diverged", "rationale",
+            "fraction", "improvement", "improvement_se", "improvement_z", "improvement_z_u0")
+    return {
+        "step": rec["step"],
+        "horizon": rec["horizon"],
+        "proposer": rec["proposer"],
+        "n_candidates": rec["n_candidates"],
+        "accepted_edit": rec["accepted_edit"],
+        "winner_index": rec["winner_index"],
+        "immediate_choice_same_pool": rec["immediate_choice_same_pool"],
+        "winner": rec["winner"],
+        "candidates": [{k: c[k] for k in keys if k in c} for c in rec["candidates"]],
+        "proposal_cost": rec["proposal_cost"],
+        "editor_stop": (rec.get("proposal_info") or {}).get("stop"),
+    }
+
+
+def run_study(
+    cfg: Config,
+    conditions: list[str],
+    seeds: list[int],
+    *,
+    out_root: str | Path | None = None,
+    device: torch.device | str | None = None,
+    force: bool = False,
+    protocol: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Every (seed, condition) in seed-major order. A failing run is logged to
+    ``failures.jsonl`` and the study moves on; re-running resumes the failed runs."""
+    import traceback
+
+    corpus, dev = _setup(cfg, None, device)
+    out, failures = [], []
+    for seed in seeds:  # seed-major order: every condition of a seed finishes together
+        for cond in conditions:
+            try:
+                out.append(run_policy(cfg, cond, seed, out_root=out_root, corpus=corpus, device=dev, force=force, protocol=protocol))
+            except Exception as e:  # noqa: BLE001 - one run's failure must not cost the others
+                failures.append({"condition": cond, "seed": seed, "error": f"{type(e).__name__}: {e}"})
+                append_jsonl(
+                    study_root(cfg, out_root) / "failures.jsonl",
+                    {**failures[-1], "time_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "traceback": traceback.format_exc()},
+                )
+                print(f"[FAILED] {cond} seed {seed}: {type(e).__name__}: {e}", flush=True)
+    if failures:
+        raise RuntimeError(
+            f"{len(failures)} run(s) failed (details in {study_root(cfg, out_root) / 'failures.jsonl'}); "
+            "re-run the same command to resume them: " + "; ".join(f"{f['condition']}/seed {f['seed']}" for f in failures)
+        )
+    return out
+
+
+# ----------------------------------------------------------------------------- Experiment B
+
+
+def _base_state_at(
+    cfg: Config, trainer: Trainer, seed: int, t: int, out_root: str | Path | None, cache_path: Path
+) -> str:
+    """Load the AdamW state at step t (Experiment A's AdamW snapshot, else train it). Returns its SHA-256."""
+    snap = run_dir_for(cfg, "adamw", seed, out_root) / "snapshots" / f"step_{t}.pt"
+    for path in (snap, cache_path):
+        if path.exists():
+            trainer.load(path)
+            if trainer.step != t:
+                raise RuntimeError(f"{path} holds step {trainer.step}, expected {t}")
+            return sha256_file(path)
+    trainer.run_steps(t, category="main_step")
+    trainer.save(cache_path, extra={"seed": seed, "note": "AdamW state for the shared-checkpoint experiment"})
+    return sha256_file(cache_path)
+
+
+def _base_sha_if_known(cfg: Config, seed: int, t: int, out_root: str | Path | None, cache_path: Path) -> str | None:
+    snap = run_dir_for(cfg, "adamw", seed, out_root) / "snapshots" / f"step_{t}.pt"
+    for path in (snap, cache_path):
+        if path.exists():
+            return sha256_file(path)
+    return None
+
+
+def run_shared(
+    cfg: Config,
+    seed: int,
+    pool: str = "llm",
+    *,
+    out_root: str | Path | None = None,
+    corpus: Corpus | None = None,
+    device: torch.device | str | None = None,
+    force: bool = False,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    out = study_root(cfg, out_root) / "shared" / pool / f"seed_{seed}"
+    t = cfg.study.shared_step
+    if (out / "summary.json").exists() and not force:
+        summ = read_json(out / "summary.json")
+        _assert_reusable(summ, cfg, None, out)
+        now = _base_sha_if_known(cfg, seed, t, out_root, out / "base_state.pt")
+        if now is not None and summ.get("base_state_sha256") not in (None, now):
+            raise RuntimeError(f"{out} was computed from a different AdamW checkpoint; re-run with --force")
+        return summ
+    if force and out.exists():
+        old = _archive(out)
+        meta = (old / "pool" / "pool_meta.json") if old else None
+        now = _base_sha_if_known(cfg, seed, t, out_root, (old / "base_state.pt") if old else out / "base_state.pt")
+        # keep the frozen pool (no new LLM calls) when it was generated from the same checkpoint
+        if meta is not None and meta.exists() and now is not None and read_json(meta).get("base_state_sha256") == now:
+            shutil.copytree(old / "pool", out / "pool")
+            if (old / "base_state.pt").exists():
+                shutil.copy2(old / "base_state.pt", out / "base_state.pt")
+    out.mkdir(parents=True, exist_ok=True)
+    corpus, dev = _setup(cfg, corpus, device)
+    evals = {k: corpus.evals[k].to(dev) for k in ("selection", "audit")}
+    ledger = Ledger()
+    trainer = Trainer(cfg, corpus, seed, dev, ledger)
+    T = cfg.train.total_steps
+    h = cfg.edit.horizon
+    bs = cfg.train.eval_batch_size
+    base_sha = _base_state_at(cfg, trainer, seed, t, out_root, out / "base_state.pt")
+    s_t = trainer.snapshot()
+    W = current_weights(trainer.model)
+
+    # ---- one frozen pool per seed
+    pool_path = out / "pool" / "proposals"
+    if pool_path.with_suffix(".json").exists():
+        pool_patches = load_patches(pool_path)
+    else:
+        proposer = make_proposer(pool, cfg, seed=seed, condition=f"shared_{pool}")
+        if proposer is None:
+            raise ValueError("pool kind must be llm | random | gradient | scripted")
+        ctx = RoundContext(trainer, cfg, t, 0, 1, h, [], out / "pool", tag=f"shared_{pool}")
+        (out / "pool").mkdir(parents=True, exist_ok=True)
+        prop = proposer.propose(ctx)
+        if not states_equal(s_t, trainer.snapshot()):
+            raise RuntimeError("proposer modified the trainer state")
+        pool_patches = [p for p in prop.patches if check_patch(p, W, cfg.edit).ok][: cfg.edit.max_candidates]
+        save_patches(pool_path, pool_patches)
+        write_json(out / "pool" / "proposal_cost.json", {"cost": prop.cost, "info": prop.info, "attempts": prop.attempts})
+        write_json(out / "pool" / "pool_meta.json", {"base_state_sha256": base_sha, "config_hash": cfg.hash(), "pool": pool, "seed": seed})
+
+    twins: list[Patch] = []
+    for p in pool_patches:
+        for k in range(cfg.study.shared_randomizations):
+            twins.append(svd_randomize(p, np_rng(seed, "svd-twin", t, p.patch_id, k), tag=str(k)))
+    candidates = [Patch.noop()] + pool_patches + twins
+    kinds = ["noop"] + ["pool"] * len(pool_patches) + ["svd_twin"] * len(twins)
+
+    # ---- phase 1: every candidate to u = h
+    eval_us = sorted(set([0, h] + list(range(cfg.train.eval_every, T - t + 1, cfg.train.eval_every)) + [T - t]))
+    curves: list[dict[int, dict[str, float]]] = []
+    blocks: dict[tuple[int, int], dict[str, Any]] = {}  # (candidate, u) -> per-block selection sums
+    diverged: dict[int, str] = {}
+    states: dict[int, Any] = {}
+
+    def ev(i: int, u: int) -> dict[str, float]:
+        sel = evaluate(trainer.model, evals["selection"], bs, dev, ledger, "branch_trajectory_eval", per_block=u in (0, h))
+        if u in (0, h):
+            blocks[(i, u)] = sel
+        out_ = {"sel": sel["nll"], "audit": evaluate(trainer.model, evals["audit"], bs, dev, ledger, "branch_trajectory_eval")["nll"]}
+        if not all(np.isfinite(list(out_.values()))):
+            raise FloatingPointError("non-finite held-out NLL")
+        return out_
+
+    for i, cand in enumerate(candidates):
+        trainer.restore(s_t)
+        apply_patch(trainer.model, cand)
+        after = {k: v.detach().cpu() for k, v in trainer.model.state_dict().items()}
+        problems = verify_applied_difference(s_t.model, after, cand, trainer.model, cfg.edit, W)
+        if problems:
+            raise RuntimeError(f"tensor-difference audit failed for {cand.patch_id}: {problems}")
+        curve: dict[int, dict[str, float]] = {}
+        try:
+            curve[0] = ev(i, 0)
+            for u in [x for x in eval_us if 0 < x <= h]:
+                trainer.run_steps(u - (trainer.step - t), category="rejected_branch_step")
+                curve[u] = ev(i, u)
+            states[i] = trainer.snapshot()
+        except FloatingPointError as e:
+            if i == 0:
+                raise
+            diverged[i] = str(e)
+        curves.append(curve)
+
+    pool_idx = [0] + [i for i, k in enumerate(kinds) if k == "pool" and i not in diverged]
+
+    def choose(u: int) -> int:
+        sig, ok = _significance([blocks[(i, u)] for i in pool_idx], cfg.edit.tie_z, cfg.edit.tie_margin)
+        return pool_idx[select_index([curves[i][u]["sel"] for i in pool_idx], cfg.edit.tie_margin, ok)]
+
+    imm, look = choose(0), choose(h)
+    needed = (set(range(len(candidates))) if cfg.study.shared_train_all else {0, imm, look}) - set(diverged)
+
+    # ---- phase 2: continue to T
+    for i in sorted(needed):
+        trainer.restore(states[i])
+        try:
+            for u in [x for x in eval_us if x > h]:
+                trainer.run_steps(u - (trainer.step - t), category="rejected_branch_step")
+                curves[i][u] = ev(i, u)
+        except FloatingPointError as e:
+            if i == 0:
+                raise
+            diverged[i] = str(e)
+        if verbose and (T - t) in curves[i]:
+            print(f"[shared {pool} s{seed}] candidate {i} ({kinds[i]}) final audit {curves[i][T - t]['audit']:.4f}", flush=True)
+
+    noop_c = curves[0]
+    cand_rows = []
+    for i, (cand, kind) in enumerate(zip(candidates, kinds)):
+        c = curves[i]
+        summ = cand.summary(W)
+        summ["patch_kind"] = summ.pop("kind", None)
+        cand_rows.append(
+            {
+                "index": i,
+                **summ,
+                "kind": kind,  # role in this experiment: noop | pool | svd_twin
+                "diverged": diverged.get(i),
+                "curve": {str(u): v for u, v in sorted(c.items())},
+                "G_audit": {str(u): noop_c[u]["audit"] - v["audit"] for u, v in sorted(c.items()) if u in noop_c},
+                "G_sel": {str(u): noop_c[u]["sel"] - v["sel"] for u, v in sorted(c.items()) if u in noop_c},
+            }
+        )
+    final_u = T - t
+    summary = {
+        "seed": seed,
+        "pool_kind": pool,
+        "config_hash": cfg.hash(),
+        "base_state_sha256": base_sha,
+        "t": t,
+        "T": T,
+        "h": h,
+        "candidates": cand_rows,
+        "immediate_winner": imm,
+        "lookahead_winner": look,
+        "final_audit": {
+            "noop": noop_c[final_u]["audit"],
+            "immediate": curves[imm][final_u]["audit"] if final_u in curves[imm] else None,
+            "lookahead": curves[look][final_u]["audit"] if final_u in curves[look] else None,
+        },
+        "H2_immediate_minus_lookahead": (
+            curves[imm][final_u]["audit"] - curves[look][final_u]["audit"]
+            if final_u in curves[imm] and final_u in curves[look]
+            else None
+        ),
+        "selectors_agree": imm == look,
+        "ledger": ledger.to_dict(),
+    }
+    write_json(out / "summary.json", summary)
+    return summary
+
+
+# ----------------------------------------------------------------------------- compute-matched AdamW
+
+
+def run_compute_matched(
+    cfg: Config,
+    seed: int,
+    reference: str = "tawsp",
+    match: str = "seconds",
+    *,
+    out_root: str | Path | None = None,
+    corpus: Corpus | None = None,
+    device: torch.device | str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Continue the AdamW run past T until its method compute equals ``reference``'s.
+
+    A stored result is reused only while both inputs (the reference run and the
+    AdamW run) are unchanged; otherwise it is recomputed, since it is derived data.
+    """
+    out = run_dir_for(cfg, f"adamw_matched_{reference}_{match}", seed, out_root)
+    ref = read_json(run_dir_for(cfg, reference, seed, out_root) / "summary.json")
+    base_dir = run_dir_for(cfg, "adamw", seed, out_root)
+    base = read_json(base_dir / "summary.json")
+    for name, s in ((reference, ref), ("adamw", base)):
+        _assert_reusable(s, cfg, None, run_dir_for(cfg, name, seed, out_root))
+    key = "method_seconds" if match == "seconds" else "method_token_passes"
+    target = float(ref["ledger"][key])
+    if (out / "summary.json").exists() and not force:
+        prev = read_json(out / "summary.json")
+        if (
+            prev.get("config_hash") == cfg.hash()
+            and prev.get("target") == target
+            and prev.get("base_ledger_method_seconds") == base["ledger"]["method_seconds"]
+        ):
+            return prev
+    corpus, dev = _setup(cfg, corpus, device)
+    evals = {k: corpus.evals[k].to(dev) for k in ("selection", "audit")}
+    ledger = Ledger.from_dict(base["ledger"])
+    trainer = Trainer(cfg, corpus, seed, dev, ledger)
+    trainer.load(base_dir / "final_state.pt")
+    cap = 3 * cfg.train.total_steps
+    extra = 0
+    while (ledger.method_seconds if match == "seconds" else ledger.method_token_passes) < target and extra < cap:
+        trainer.train_step()
+        extra += 1
+    bs = cfg.train.eval_batch_size
+    sel = evaluate(trainer.model, evals["selection"], bs, dev, None)
+    aud = evaluate(trainer.model, evals["audit"], bs, dev, None)
+    out.mkdir(parents=True, exist_ok=True)
+    atomic_torch_save({k: v.detach().cpu() for k, v in trainer.model.state_dict().items()}, out / "final_model.pt")
+    summary = {
+        "condition": f"adamw_matched_{reference}_{match}",
+        "seed": seed,
+        "config_hash": cfg.hash(),
+        "reference": reference,
+        "match": match,
+        "target": target,
+        "base_ledger_method_seconds": base["ledger"]["method_seconds"],
+        "extra_updates": extra,
+        "final": {"step": trainer.step, "sel_nll": sel["nll"], "audit_nll": aud["nll"], "audit_ppl": float(np.exp(aud["nll"]))},
+        "ledger": ledger.to_dict(),
+    }
+    write_json(out / "summary.json", summary)
+    return summary
+
+
+# ----------------------------------------------------------------------------- protocol / test
+
+
+def freeze_protocol(cfg: Config, path: str | Path, notes: str = "") -> dict[str, Any]:
+    from .editor.prompts import PROMPT_VERSION, SYSTEM_TEMPLATE
+    from .editor.workspace import TOOL_SPECS
+    from .utils import sha256_json, sha256_text
+
+    corpus = prepare_corpus(cfg.data)
+    protocol = {
+        "frozen_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "config_hash": cfg.hash(),
+        "config": cfg.to_dict(),
+        "code_fingerprint": code_fingerprint(),
+        "prompt_version": PROMPT_VERSION,
+        "system_template_sha256": sha256_text(SYSTEM_TEMPLATE),
+        "tool_specs_sha256": sha256_json(TOOL_SPECS),
+        "data_fingerprint": corpus.manifest.get("fingerprint"),
+        "editor": {
+            "backend": cfg.editor.backend,
+            "model": cfg.editor.model,
+            "effort": cfg.editor.effort,
+            "fallbacks": cfg.editor.fallbacks,
+        },
+        "budgets": {
+            "inspection": cfg.edit.inspection_budget,
+            "probe_batches": cfg.edit.probe_budget,
+            "candidates": cfg.edit.max_candidates,
+            "rho": cfg.edit.rho,
+            "rank": cfg.edit.max_rank,
+            "matrices": cfg.edit.max_matrices,
+        },
+        "eval_seeds": cfg.study.eval_seeds,
+        "pilot_seeds": cfg.study.pilot_seeds,
+        "notes": notes,
+    }
+    protocol["protocol_hash"] = sha256_json(protocol)
+    write_json(path, protocol)
+    return protocol
+
+
+def run_test_eval(
+    cfg: Config,
+    protocol_path: str | Path,
+    *,
+    out_root: str | Path | None = None,
+    device: torch.device | str | None = None,
+    confirm_frozen: bool = False,
+) -> dict[str, Any]:
+    """Evaluate every finished run on the WikiText-2 test split (after freezing only)."""
+    if not confirm_frozen:
+        raise RuntimeError("test evaluation happens once, after all decisions are frozen: pass --confirm-frozen")
+    protocol = read_json(protocol_path)
+    root = study_root(cfg, out_root)
+    corpus, dev = _setup(cfg, None, device)
+    test = corpus.evals["test"].to(dev)
+    from .model import build_model
+
+    model = build_model(cfg.model, 0).to(dev)
+    rows = []
+    for summ_path in sorted(root.glob("*/seed_*/summary.json")):
+        s = read_json(summ_path)
+        mpath = summ_path.parent / "final_model.pt"
+        if not mpath.exists():
+            continue
+        if s.get("config_hash") != protocol["config_hash"]:
+            rows.append({"run": str(summ_path.parent), "skipped": "config hash differs from protocol"})
+            continue
+        model.load_state_dict(torch.load(mpath, map_location="cpu"))
+        r = evaluate(model, test, cfg.train.eval_batch_size, dev)
+        rows.append({"condition": s["condition"], "seed": s["seed"], "test_nll": r["nll"], "test_ppl": r["ppl"]})
+    result = {"protocol_hash": protocol["protocol_hash"], "evaluated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "runs": rows}
+    write_json(root / "test_results.json", result)
+    return result
+
+
+def load_json_lines(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.exists() else []

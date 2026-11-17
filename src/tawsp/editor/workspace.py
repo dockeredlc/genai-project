@@ -1,0 +1,840 @@
+"""The editor's restricted, budgeted view of the student (proposal Sec. 4).
+
+The editor sees only (i) training examples, (ii) training diagnostics and (iii)
+budgeted reads of the *editable* matrices. It acts by submitting low-rank patches.
+Budgets are enforced here, so they hold for any editor backend:
+
+* ``inspection_budget`` (20) - every tool call except ``submit_candidate`` /
+  ``finish_round`` costs one;
+* ``probe_budget`` (8) - training-probe forward batches (``activation_stats``
+  uses 1, ``probe_patch`` uses ``num_batches``);
+* ``max_candidates`` (3) - submissions; an invalid submission still consumes one.
+
+The workspace keeps only what its tools need: a private eval-mode copy of the
+student, the training blocks, a decode function, training-side diagnostics and
+the budgets. It holds no reference to the round context, the trainer, the
+optimizer, the corpus object or any held-out set. Isolation therefore holds by
+construction: no selection/audit/test information can reach the editor, and
+nothing it does can touch the trainer.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Callable
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from ..data import load_tokenizer, probe_indices
+from ..expr import LANGUAGE_REFERENCE, ExprError, evaluate_array
+from ..model import editable_matrices, matrix_role
+from ..patches import MatrixEdit, Patch, PatchCheck, check_patch, rescale_edit
+from ..utils import DeviceTimer, write_json
+
+if TYPE_CHECKING:
+    from ..proposers import RoundContext
+
+
+class ToolError(Exception):
+    pass
+
+
+def _sig(x: float, digits: int = 4) -> float | None:
+    if x is None or not math.isfinite(float(x)):
+        return None
+    return float(f"{float(x):.{digits}g}")
+
+
+def _sig_list(a: Any, digits: int = 4) -> Any:
+    arr = np.asarray(a, dtype=np.float64)
+    if arr.ndim == 0:
+        return _sig(float(arr), digits)
+    return [_sig_list(x, digits) for x in arr]
+
+
+# ----------------------------------------------------------------------------- schemas
+
+PATCH_EDITS_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "minItems": 1,
+    "description": (
+        "One entry per edited matrix (at most 2, distinct). Each entry gives factor expressions "
+        "B (out x r) and A (r x in), r <= 2, so that dW = B @ A."
+    ),
+    "items": {
+        "type": "object",
+        "properties": {
+            "matrix": {"type": "string", "description": "Editable matrix name, e.g. 'L1.mlp.fc'."},
+            "B": {"type": "string", "description": "Factor expression for B (out x r). A 1-D result is used as a column."},
+            "A": {"type": "string", "description": "Factor expression for A (r x in). A 1-D result is used as a row."},
+            "scale_to_cap": {
+                "type": "number",
+                "description": "Optional, in (0, 1]: rescale so that ||B@A||_F = scale_to_cap * rho * ||W||_F.",
+            },
+        },
+        "required": ["matrix", "B", "A"],
+        "additionalProperties": False,
+    },
+}
+
+TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "name": "list_matrices",
+        "description": (
+            "List every editable matrix with its role, shape, Frobenius norm, per-round edit cap "
+            "(rho*||W||_F), leading singular values, stable rank, recent gradient norm and recent "
+            "training-update norm, plus a summary of frozen parameters. Call this early to orient yourself."
+        ),
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "get_training_diagnostics",
+        "description": (
+            "Training-side diagnostics: step and schedule, the training-loss curve so far, per-matrix "
+            "gradient norms and update norms over recent windows, and what happened in previous rounds. "
+            "Contains no held-out information."
+        ),
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "matrix_stats",
+        "description": (
+            "Detailed statistics of one editable matrix: the full singular-value spectrum, row and column "
+            "norm summaries (with the most extreme indices), entry quantiles, and per-head (attention) or "
+            "per-neuron (MLP) norms. Use before designing an edit to a specific matrix."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"matrix": {"type": "string"}},
+            "required": ["matrix"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "read_matrix",
+        "description": (
+            "Read raw values of a rectangular block W[row_start:row_end, col_start:col_end] of an editable "
+            "matrix (end-exclusive, at most {max_el} values per call, 4 significant digits)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "matrix": {"type": "string"},
+                "row_start": {"type": "integer", "minimum": 0},
+                "row_end": {"type": "integer", "minimum": 1},
+                "col_start": {"type": "integer", "minimum": 0},
+                "col_end": {"type": "integer", "minimum": 1},
+            },
+            "required": ["matrix", "row_start", "row_end", "col_start", "col_end"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_singular_vectors",
+        "description": (
+            "Return singular values and the corresponding left (output-space) and/or right (input-space) "
+            "singular vectors of an editable matrix for up to 4 indices (0 = largest)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "matrix": {"type": "string"},
+                "indices": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "maxItems": 4},
+                "side": {"type": "string", "enum": ["left", "right", "both"]},
+            },
+            "required": ["matrix", "indices"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "read_training_examples",
+        "description": "Decode a few training sequences from the probe batches (text only, truncated).",
+        "input_schema": {
+            "type": "object",
+            "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 3}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "activation_stats",
+        "description": (
+            "Run the student on one training-probe batch (consumes 1 probe batch) and report its loss, "
+            "per-head attention statistics (entropy, attention to the first token / previous token / self), "
+            "per-layer MLP neuron activity (dead or rarely active GELU neurons, most active neurons) and "
+            "residual-stream norms."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"batch_index": {"type": "integer", "minimum": 0}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "probe_patch",
+        "description": (
+            "Measure a hypothetical patch on the first num_batches training-probe batches: returns the "
+            "unpatched and patched training loss per batch (forward only, dropout off) and the patch norms. "
+            "Consumes num_batches probe batches. The same batches are reused across probes, so differences "
+            "between probes are paired. This is a noisy, immediate, training-data signal only."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "edits": PATCH_EDITS_SCHEMA,
+                "num_batches": {"type": "integer", "minimum": 1},
+            },
+            "required": ["edits", "num_batches"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "submit_candidate",
+        "description": (
+            "Submit one candidate patch for selection. Consumes one of your submissions even if the patch "
+            "is invalid. Include a short rationale (the hypothesis behind the edit)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "edits": PATCH_EDITS_SCHEMA,
+                "rationale": {"type": "string"},
+            },
+            "required": ["edits", "rationale"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "finish_round",
+        "description": "End this round. Call it when you have submitted all candidates you believe in (zero is fine).",
+        "input_schema": {
+            "type": "object",
+            "properties": {"note": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+]
+
+INSPECTION_TOOLS = {
+    "list_matrices",
+    "get_training_diagnostics",
+    "matrix_stats",
+    "read_matrix",
+    "get_singular_vectors",
+    "read_training_examples",
+    "activation_stats",
+    "probe_patch",
+}
+
+
+def tool_specs(max_read: int) -> list[dict[str, Any]]:
+    specs = copy.deepcopy(TOOL_SPECS)
+    for s in specs:
+        s["description"] = s["description"].replace("{max_el}", str(max_read))
+    return specs
+
+
+# ------------------------------------------------------------------- arg validation
+
+
+def validate_args(schema: dict[str, Any], value: Any, path: str = "input") -> Any:
+    """Validate against the JSON-schema subset used by the tool specs; return a normalized copy.
+
+    Integral floats (``2.0``) are converted to ``int`` *before* the minimum/maximum
+    checks, so they cannot bypass them.
+    """
+    t = schema.get("type")
+    if t == "object":
+        if not isinstance(value, dict):
+            raise ToolError(f"{path} must be an object")
+        props = schema.get("properties", {})
+        for req in schema.get("required", []):
+            if req not in value:
+                raise ToolError(f"{path}.{req} is required")
+        if schema.get("additionalProperties") is False:
+            extra = set(value) - set(props)
+            if extra:
+                raise ToolError(f"{path}: unexpected field(s) {sorted(extra)}")
+        return {k: (validate_args(props[k], v, f"{path}.{k}") if k in props else v) for k, v in value.items()}
+    if t == "array":
+        if not isinstance(value, list):
+            raise ToolError(f"{path} must be an array")
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            raise ToolError(f"{path} needs at least {schema['minItems']} item(s)")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            raise ToolError(f"{path} allows at most {schema['maxItems']} item(s)")
+        return [validate_args(schema.get("items", {}), v, f"{path}[{i}]") for i, v in enumerate(value)]
+    if t == "string":
+        if not isinstance(value, str):
+            raise ToolError(f"{path} must be a string")
+        if "enum" in schema and value not in schema["enum"]:
+            raise ToolError(f"{path} must be one of {schema['enum']}")
+        return value
+    if t == "integer":
+        if isinstance(value, bool):
+            raise ToolError(f"{path} must be an integer")
+        if isinstance(value, float):
+            if not (math.isfinite(value) and value.is_integer()):
+                raise ToolError(f"{path} must be an integer")
+            value = int(value)
+        if not isinstance(value, int):
+            raise ToolError(f"{path} must be an integer")
+        if "minimum" in schema and value < schema["minimum"]:
+            raise ToolError(f"{path} must be >= {schema['minimum']}")
+        if "maximum" in schema and value > schema["maximum"]:
+            raise ToolError(f"{path} must be <= {schema['maximum']}")
+        return value
+    if t == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ToolError(f"{path} must be a finite number")
+        return float(value)
+    return value
+
+
+@dataclass
+class RoundInfo:
+    """The only facts about the round the workspace keeps (no trainer, no data handles)."""
+
+    step: int
+    round_index: int
+    rounds_total: int
+    seed: int
+    history: list[dict[str, Any]] = field(default_factory=list)
+
+
+# ----------------------------------------------------------------------------- workspace
+
+
+class EditorWorkspace:
+    def __init__(self, ctx: "RoundContext", source: str = "llm"):
+        tr = ctx.trainer
+        self.cfg = ctx.cfg
+        self.ecfg = ctx.cfg.edit
+        self.source = source
+        self.device = tr.device
+        self.ledger = tr.ledger  # compute accounting only
+        self.step = ctx.step
+        self.round = RoundInfo(ctx.step, ctx.round_index, ctx.rounds_total, tr.seed, copy.deepcopy(list(ctx.history)))
+        # training data only: the block tensor and a decode function (no corpus object, no eval sets)
+        self.train_blocks = tr.corpus.train_blocks
+        self.context_len = tr.corpus.context
+        tok_path = tr.corpus.tokenizer_path
+        self._decode: Callable[[list[int]], str] | None = (
+            (lambda ids, _p=tok_path: load_tokenizer(_p).decode([int(i) for i in ids])) if tok_path else None
+        )
+        # private copy of the student: probes can never touch the trainer
+        self.model = copy.deepcopy(tr.model).eval()
+        for p in self.model.parameters():
+            p.requires_grad_(False)
+        self._mats = editable_matrices(self.model)
+        self._base = {n: p.detach().clone() for n, p in self._mats.items()}
+        self.weights = {n: p.detach().cpu().double().numpy() for n, p in self._mats.items()}
+        self.caps = {n: self.ecfg.rho * float(np.linalg.norm(W)) for n, W in self.weights.items()}
+        self._svd: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        n_blocks = self.train_blocks.shape[0]
+        self.probe_idx = [
+            probe_indices(n_blocks, self.ecfg.probe_batch_size, tr.seed, "editor-probe", ctx.step, j)
+            for j in range(self.ecfg.probe_budget)
+        ]
+        self._baseline: dict[int, float] = {}
+        self.inspection_left = int(self.ecfg.inspection_budget)
+        self.probe_left = int(self.ecfg.probe_budget)
+        self.attempts_left = int(self.ecfg.max_candidates)
+        self.candidates: list[Patch] = []
+        self.attempts: list[dict[str, Any]] = []
+        self.calls: list[dict[str, Any]] = []
+        self.finished = False
+        self.finish_note: str | None = None
+        self.diag = self._collect_diagnostics(tr)
+        self.specs = tool_specs(self.ecfg.read_max_elements)
+        self._spec_by_name = {s["name"]: s for s in self.specs}
+        self._impl: dict[str, Callable[..., dict[str, Any]]] = {
+            "list_matrices": self.list_matrices,
+            "get_training_diagnostics": self.get_training_diagnostics,
+            "matrix_stats": self.matrix_stats,
+            "read_matrix": self.read_matrix,
+            "get_singular_vectors": self.get_singular_vectors,
+            "read_training_examples": self.read_training_examples,
+            "activation_stats": self.activation_stats,
+            "probe_patch": self.probe_patch,
+            "submit_candidate": self.submit_candidate,
+            "finish_round": self.finish_round,
+        }
+
+    # ------------------------------------------------------------------ dispatch
+    @property
+    def done(self) -> bool:
+        return self.finished or self.attempts_left <= 0
+
+    def budget_status(self) -> dict[str, int]:
+        return {
+            "inspection_calls_left": self.inspection_left,
+            "probe_batches_left": self.probe_left,
+            "submissions_left": self.attempts_left,
+            "candidates_accepted": len(self.candidates),
+        }
+
+    def call(self, name: str, args: Any) -> tuple[dict[str, Any], bool]:
+        t0 = time.perf_counter()
+        charged = False
+        try:
+            if self.done:
+                raise ToolError("the round is over; no further tool calls are processed")
+            spec = self._spec_by_name.get(name)
+            if spec is None:
+                raise ToolError(f"unknown tool '{name}'")
+            args = validate_args(spec["input_schema"], args if args is not None else {})
+            if name in INSPECTION_TOOLS:
+                if self.inspection_left <= 0:
+                    raise ToolError("inspection budget exhausted: submit candidates or call finish_round")
+                self.inspection_left -= 1
+                charged = True
+            result = self._impl[name](**(args or {}))
+            is_error = False
+        except ToolError as e:
+            result, is_error = {"error": str(e)}, True
+        except (ExprError, ValueError) as e:
+            result, is_error = {"error": f"{type(e).__name__}: {e}"}, True
+        except Exception as e:  # noqa: BLE001 - a bad tool call must never abort the study
+            result, is_error = {"error": f"{type(e).__name__}: {e}"}, True
+        result["budget"] = self.budget_status()
+        self.calls.append(
+            {
+                "tool": name,
+                "args": _truncate(args),
+                "is_error": is_error,
+                "charged_inspection": charged,
+                "result_preview": _truncate(result, 600),
+                "seconds": round(time.perf_counter() - t0, 4),
+                "budget_after": self.budget_status(),
+            }
+        )
+        return result, is_error
+
+    def calls_summary(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for c in self.calls:
+            out[c["tool"]] = out.get(c["tool"], 0) + 1
+        return out
+
+    def write_log(self, path: Any, extra: dict[str, Any] | None = None) -> None:
+        write_json(
+            path,
+            {
+                "step": self.step,
+                "budgets": {
+                    "inspection_budget": self.ecfg.inspection_budget,
+                    "probe_budget": self.ecfg.probe_budget,
+                    "max_candidates": self.ecfg.max_candidates,
+                },
+                "final_budget": self.budget_status(),
+                "calls": self.calls,
+                "attempts": self.attempts,
+                "candidates": [c.summary(self.weights) for c in self.candidates],
+                "finish_note": self.finish_note,
+                **(extra or {}),
+            },
+        )
+
+    # ------------------------------------------------------------------ helpers
+    def _check_matrix(self, name: str) -> np.ndarray:
+        if name not in self.weights:
+            raise ToolError(f"unknown or non-editable matrix '{name}'. Editable: {list(self.weights)}")
+        return self.weights[name]
+
+    def svd(self, name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if name not in self._svd:
+            self._svd[name] = np.linalg.svd(self.weights[name], full_matrices=False)
+        return self._svd[name]
+
+    def _collect_diagnostics(self, tr: Any) -> dict[str, Any]:
+        log = tr.train_log
+        return {
+            "train_log": copy.deepcopy(log),
+            "recent_grad_norm": tr.recent_grad_norms(50),
+            "recent_loss": float(np.mean(tr.recent_losses(50))) if tr.recent_losses(50) else None,
+            "last_update_norm": (log[-1]["update_norm"] if log else {}),
+            "lr": tr.lr_at(tr.step),
+        }
+
+    def _probe_batch(self, j: int) -> torch.Tensor:
+        idx = torch.from_numpy(np.asarray(self.probe_idx[j], dtype=np.int64))
+        return self.train_blocks.index_select(0, idx).to(device=self.device, dtype=torch.long)
+
+    @torch.no_grad()
+    def _batch_loss(self, j: int, category: str = "probe_forward") -> float:
+        batch = self._probe_batch(j)
+        with DeviceTimer(self.device) as t:
+            total = 0.0
+            n = 0
+            for mb in batch.split(self.cfg.train.eval_batch_size):
+                s, k = self.model.loss_sum(mb)
+                total += float(s.item())
+                n += k
+        tokens = int(batch.numel())
+        self.ledger.add(category, count=1, tokens=tokens, passes=tokens, seconds=t.seconds)
+        return total / max(n, 1)
+
+    def baseline_loss(self, j: int) -> float:
+        if j not in self._baseline:
+            self._baseline[j] = self._batch_loss(j)
+        return self._baseline[j]
+
+    @torch.no_grad()
+    def _apply_to_probe_model(self, patch: Patch) -> None:
+        for e in patch.edits:
+            p = self._mats[e.matrix]
+            p.add_(torch.from_numpy(e.delta()).to(device=p.device, dtype=p.dtype))
+
+    @torch.no_grad()
+    def _reset_probe_model(self) -> None:
+        for n, p in self._mats.items():
+            p.copy_(self._base[n])
+
+    def build_patch(self, edits: list[dict[str, Any]]) -> tuple[Patch, PatchCheck]:
+        """Evaluate factor expressions into a Patch and check admissibility."""
+        cfgm = self.cfg.model
+        built = []
+        for i, item in enumerate(edits):
+            name = item["matrix"]
+            W = self._check_matrix(name)
+            U, S, Vt = self.svd(name)
+            env = {
+                "W": W,
+                "U": U,
+                "S": S,
+                "Vt": Vt,
+                "d_model": cfgm.d_model,
+                "d_mlp": cfgm.d_mlp,
+                "n_head": cfgm.n_head,
+                "head_dim": cfgm.d_model // cfgm.n_head,
+            }
+            funcs = {"mat": lambda other: self._check_matrix(str(other)).copy()}
+            try:
+                B = evaluate_array(item["B"], env, funcs)
+                A = evaluate_array(item["A"], env, funcs)
+            except ExprError as e:
+                raise ToolError(f"edits[{i}] ({name}): {e}") from e
+            if B.ndim == 1:
+                B = B.reshape(-1, 1)
+            if A.ndim == 1:
+                A = A.reshape(1, -1)
+            edit = MatrixEdit(name, B, A)
+            if "scale_to_cap" in item:
+                f = float(item["scale_to_cap"])
+                if not 0.0 < f <= 1.0:
+                    raise ToolError(f"edits[{i}].scale_to_cap must be in (0, 1], got {f}")
+                if B.ndim == 2 and A.ndim == 2 and B.shape[1] == A.shape[0] and B.shape[0] == W.shape[0] and A.shape[1] == W.shape[1]:
+                    try:
+                        edit = rescale_edit(edit, W, self.ecfg.rho, f)
+                    except ValueError as e:
+                        raise ToolError(f"edits[{i}]: {e}") from e
+            built.append(edit)
+        patch = Patch(built, source=self.source)
+        return patch, check_patch(patch, self.weights, self.ecfg)
+
+    # ------------------------------------------------------------------ tools
+    def list_matrices(self) -> dict[str, Any]:
+        rows = []
+        for n, W in self.weights.items():
+            _, S, _ = self.svd(n)
+            rows.append(
+                {
+                    "name": n,
+                    "role": matrix_role(n),
+                    "shape": list(W.shape),
+                    "frobenius": _sig(np.linalg.norm(W)),
+                    "cap": _sig(self.caps[n]),
+                    "top_singular_values": _sig_list(S[:4]),
+                    "stable_rank": _sig(float((S**2).sum() / max(S[0] ** 2, 1e-30))),
+                    "mean_abs_entry": _sig(float(np.abs(W).mean())),
+                    "recent_grad_norm": _sig(self.diag["recent_grad_norm"].get(n, float("nan"))),
+                    "last_window_update_norm": _sig(self.diag["last_update_norm"].get(n, float("nan"))),
+                }
+            )
+        frozen = {}
+        for i, blk in enumerate(self.model.blocks):
+            frozen[f"L{i}.ln_1.gain_mean"] = _sig(float(blk.ln_1.weight.mean()))
+            frozen[f"L{i}.ln_2.gain_mean"] = _sig(float(blk.ln_2.weight.mean()))
+        frozen["ln_f.gain_mean"] = _sig(float(self.model.ln_f.weight.mean()))
+        frozen["token_embedding_row_norm_mean"] = _sig(float(self.model.wte.weight.norm(dim=1).mean()))
+        frozen["position_embedding_row_norm_mean"] = _sig(float(self.model.wpe.weight[: self.context_len].norm(dim=1).mean()))
+        return {
+            "rho": self.ecfg.rho,
+            "max_rank": self.ecfg.max_rank,
+            "max_matrices_per_patch": self.ecfg.max_matrices,
+            "matrices": rows,
+            "frozen_parameter_summary": frozen,
+        }
+
+    def get_training_diagnostics(self) -> dict[str, Any]:
+        log = self.diag["train_log"]
+        stride = max(1, len(log) // 40)
+        curve = [[e["step"], _sig(e["loss"])] for e in log[::stride]]
+        if log and (not curve or curve[-1][0] != log[-1]["step"]):
+            curve.append([log[-1]["step"], _sig(log[-1]["loss"])])
+        o = self.cfg.optim
+        T = self.cfg.train.total_steps
+        return {
+            "step": self.step,
+            "total_steps_T": T,
+            "updates_remaining_after_this_round": T - self.step,
+            "round": self.round.round_index + 1,
+            "rounds_total": self.round.rounds_total,
+            "optimizer": {
+                "type": "AdamW",
+                "lr_now": self.diag["lr"],
+                "schedule": o.schedule,
+                "betas": [o.beta1, o.beta2],
+                "weight_decay": o.weight_decay,
+                "moments_reset_after_edit": False,
+            },
+            "batch": {
+                "sequences_per_update": self.cfg.train.batch_size,
+                "context_tokens": self.context_len,
+            },
+            "train_loss_curve_[step,loss]": curve,
+            "mean_train_loss_last_50_updates": _sig(self.diag["recent_loss"]) if self.diag["recent_loss"] else None,
+            "grad_norm_recent_50_updates": {k: _sig(v) for k, v in self.diag["recent_grad_norm"].items()},
+            "update_norm_last_window": {k: _sig(v) for k, v in self.diag["last_update_norm"].items()},
+            "previous_rounds": self.round.history,
+        }
+
+    def matrix_stats(self, matrix: str) -> dict[str, Any]:
+        W = self._check_matrix(matrix)
+        _, S, _ = self.svd(matrix)
+        rn = np.linalg.norm(W, axis=1)
+        cn = np.linalg.norm(W, axis=0)
+
+        def summ(v: np.ndarray, what: str) -> dict[str, Any]:
+            order = np.argsort(v)
+            return {
+                "mean": _sig(v.mean()),
+                "std": _sig(v.std()),
+                f"smallest_{what}": [[int(i), _sig(v[i])] for i in order[:5]],
+                f"largest_{what}": [[int(i), _sig(v[i])] for i in order[::-1][:5]],
+            }
+
+        out: dict[str, Any] = {
+            "matrix": matrix,
+            "role": matrix_role(matrix),
+            "shape": list(W.shape),
+            "singular_values": _sig_list(S),
+            "row_norms": summ(rn, "rows"),
+            "col_norms": summ(cn, "cols"),
+            "entry_quantiles": {
+                str(q): _sig(np.quantile(W, q)) for q in (0.0, 0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99, 1.0)
+            },
+        }
+        kind = matrix.split(".", 1)[1]
+        hd = self.cfg.model.d_model // self.cfg.model.n_head
+        if kind in ("attn.q", "attn.k", "attn.v"):
+            out["per_head_frobenius"] = [_sig(np.linalg.norm(W[h * hd : (h + 1) * hd])) for h in range(self.cfg.model.n_head)]
+        elif kind == "attn.o":
+            out["per_head_frobenius"] = [_sig(np.linalg.norm(W[:, h * hd : (h + 1) * hd])) for h in range(self.cfg.model.n_head)]
+        elif kind == "mlp.fc":
+            out["neuron_input_norm_quantiles"] = {str(q): _sig(np.quantile(rn, q)) for q in (0.0, 0.1, 0.5, 0.9, 1.0)}
+        elif kind == "mlp.proj":
+            out["neuron_output_norm_quantiles"] = {str(q): _sig(np.quantile(cn, q)) for q in (0.0, 0.1, 0.5, 0.9, 1.0)}
+        return out
+
+    def read_matrix(self, matrix: str, row_start: int, row_end: int, col_start: int, col_end: int) -> dict[str, Any]:
+        W = self._check_matrix(matrix)
+        rs, re_, cs, ce = int(row_start), int(row_end), int(col_start), int(col_end)
+        if not (0 <= rs < re_ <= W.shape[0] and 0 <= cs < ce <= W.shape[1]):
+            raise ToolError(f"block out of range for shape {list(W.shape)} (end-exclusive)")
+        n = (re_ - rs) * (ce - cs)
+        if n > self.ecfg.read_max_elements:
+            raise ToolError(f"requested {n} values; at most {self.ecfg.read_max_elements} per call")
+        return {"matrix": matrix, "rows": [rs, re_], "cols": [cs, ce], "values": _sig_list(W[rs:re_, cs:ce])}
+
+    def get_singular_vectors(self, matrix: str, indices: list[int], side: str = "both") -> dict[str, Any]:
+        W = self._check_matrix(matrix)
+        U, S, Vt = self.svd(matrix)
+        out: dict[str, Any] = {"matrix": matrix, "shape": list(W.shape), "vectors": []}
+        for i in indices:
+            i = int(i)
+            if not 0 <= i < len(S):
+                raise ToolError(f"singular index {i} out of range (0..{len(S) - 1})")
+            item: dict[str, Any] = {"index": i, "sigma": _sig(S[i])}
+            if side in ("left", "both"):
+                item["left_u (output space)"] = _sig_list(U[:, i], 3)
+            if side in ("right", "both"):
+                item["right_v (input space)"] = _sig_list(Vt[i], 3)
+            out["vectors"].append(item)
+        return out
+
+    def read_training_examples(self, count: int = 2) -> dict[str, Any]:
+        count = int(count)
+        limit = min(3, len(self.probe_idx[0]))
+        if not 1 <= count <= limit:
+            raise ToolError(f"count must be between 1 and {limit}")
+        texts = []
+        for i in range(count):
+            block = self.train_blocks[int(self.probe_idx[0][i])].tolist()
+            text = self._decode(block) if self._decode is not None else " ".join(map(str, block[:64]))
+            texts.append(text[:700])
+        return {"examples": texts, "note": "sequences from training-probe batch 0, truncated"}
+
+    @torch.no_grad()
+    def activation_stats(self, batch_index: int = 0) -> dict[str, Any]:
+        j = int(batch_index)
+        if not 0 <= j < len(self.probe_idx):
+            raise ToolError(f"batch_index must be in [0, {len(self.probe_idx) - 1}]")
+        if self.probe_left < 1:
+            raise ToolError("probe budget exhausted")
+        self.probe_left -= 1
+        batch = self._probe_batch(j)
+        layers = []
+        losses = []
+        with DeviceTimer(self.device) as t:
+            agg: dict[str, Any] = {}
+            for mb in batch.split(self.cfg.train.eval_batch_size):
+                loss, cache = self.model.forward_with_cache(mb)
+                losses.append(float(loss) * mb.shape[0])
+                for i in range(len(self.model.blocks)):
+                    att = cache[f"L{i}.attn_probs"].float()
+                    ent = -(att * torch.log(att.clamp_min(1e-12))).sum(-1)  # B,H,T
+                    T = att.shape[-1]
+                    idx = torch.arange(T, device=att.device)
+                    selfp = att[..., idx, idx]
+                    prev = att[..., idx[1:], idx[:-1]]
+                    acc = agg.setdefault(i, {"ent": 0.0, "sink": 0.0, "self": 0.0, "prev": 0.0, "maxp": 0.0, "n": 0, "pos": 0.0, "act": 0.0, "rms": 0.0})
+                    acc["ent"] = acc["ent"] + ent.sum((0, 2))
+                    acc["sink"] = acc["sink"] + att[..., 0].sum((0, 2))
+                    acc["self"] = acc["self"] + selfp.sum((0, 2))
+                    acc["prev"] = acc["prev"] + prev.sum((0, 2)) * T / max(T - 1, 1)
+                    acc["maxp"] = acc["maxp"] + att.max(-1).values.sum((0, 2))
+                    acc["n"] += att.shape[0] * T
+                    pre = cache[f"L{i}.mlp_pre"].float()
+                    acc["pos"] = acc["pos"] + (pre > 0).float().sum((0, 1))
+                    acc["act"] = acc["act"] + F.gelu(pre, approximate="tanh").sum((0, 1))
+                    acc["rms"] = acc["rms"] + cache[f"L{i}.resid_out"].float().pow(2).mean(-1).sqrt().sum()
+            for i, acc in agg.items():
+                n = acc["n"]
+                rate = (acc["pos"] / n).cpu().numpy()
+                mean_act = (acc["act"] / n).cpu().numpy()
+                order = np.argsort(-rate)
+                layers.append(
+                    {
+                        "layer": i,
+                        "heads": [
+                            {
+                                "head": h,
+                                "entropy_nats": _sig(float(acc["ent"][h] / n), 3),
+                                "attn_to_first_token": _sig(float(acc["sink"][h] / n), 3),
+                                "attn_to_previous_token": _sig(float(acc["prev"][h] / n), 3),
+                                "attn_to_self": _sig(float(acc["self"][h] / n), 3),
+                                "mean_max_prob": _sig(float(acc["maxp"][h] / n), 3),
+                            }
+                            for h in range(len(acc["ent"]))
+                        ],
+                        "mlp": {
+                            "mean_activation_rate": _sig(float(rate.mean()), 3),
+                            "dead_neurons_(<1%_active)": [int(k) for k in np.where(rate < 0.01)[0][:32]],
+                            "n_dead": int((rate < 0.01).sum()),
+                            "n_rarely_active_(<5%)": int((rate < 0.05).sum()),
+                            "n_almost_always_active_(>95%)": int((rate > 0.95).sum()),
+                            "most_active_[idx,rate]": [[int(k), _sig(rate[k], 3)] for k in order[:6]],
+                            "largest_mean_output_[idx,value]": [
+                                [int(k), _sig(mean_act[k], 3)] for k in np.argsort(-np.abs(mean_act))[:6]
+                            ],
+                        },
+                        "residual_rms_after_block": _sig(float(acc["rms"] / (n)), 4),
+                    }
+                )
+        tokens = int(batch.numel())
+        self.ledger.add("probe_forward", count=1, tokens=tokens, passes=tokens, seconds=t.seconds)
+        return {"batch_index": j, "probe_batch_loss": _sig(sum(losses) / batch.shape[0]), "layers": layers}
+
+    def probe_patch(self, edits: list[dict[str, Any]], num_batches: int) -> dict[str, Any]:
+        k = int(num_batches)
+        if not 1 <= k <= self.probe_left:
+            raise ToolError(f"num_batches must be between 1 and the remaining probe budget ({self.probe_left}); got {k}")
+        patch, chk = self.build_patch(edits)
+        if not chk.ok:
+            raise ToolError(f"patch not admissible: {chk.message()}")
+        self.probe_left -= k
+        base = [self.baseline_loss(j) for j in range(k)]
+        self._apply_to_probe_model(patch)
+        try:
+            patched = [self._batch_loss(j) for j in range(k)]
+        finally:
+            self._reset_probe_model()
+        deltas = [p - b for p, b in zip(patched, base)]
+        return {
+            "per_batch": [
+                {"batch": j, "unpatched": _sig(b, 6), "patched": _sig(p, 6), "delta": _sig(d, 4)}
+                for j, (b, p, d) in enumerate(zip(base, patched, deltas))
+            ],
+            "mean_delta": _sig(float(np.mean(deltas)), 4),
+            "norms": {m: {kk: _sig(v) for kk, v in d.items()} for m, d in chk.norms.items()},
+        }
+
+    def submit_candidate(self, edits: list[dict[str, Any]], rationale: str) -> dict[str, Any]:
+        if self.attempts_left <= 0:
+            raise ToolError("no submissions left")
+        self.attempts_left -= 1
+        record: dict[str, Any] = {"attempt": len(self.attempts), "rationale": rationale[:4000], "edits": edits}
+        try:
+            patch, chk = self.build_patch(edits)
+            if not chk.ok:
+                raise ToolError(f"patch not admissible: {chk.message()}")
+        except ToolError as e:
+            record["valid"] = False
+            record["error"] = str(e)
+            self.attempts.append(record)
+            if self.attempts_left <= 0:
+                self.finished = True
+            raise ToolError(f"invalid submission (attempt consumed): {e}") from e
+        k = len(self.candidates)
+        patch.patch_id = f"{self.source}-s{self.step}-c{k}"
+        patch.meta = {"rationale": rationale[:4000], "spec": edits, "norms": chk.norms, "attempt": record["attempt"]}
+        self.candidates.append(patch)
+        record["valid"] = True
+        record["candidate_index"] = k
+        record["norms"] = chk.norms
+        self.attempts.append(record)
+        if self.attempts_left <= 0:
+            self.finished = True
+        return {
+            "accepted_as_candidate": k,
+            "norms": {m: {kk: _sig(v) for kk, v in d.items()} for m, d in chk.norms.items()},
+            "note": "candidate stored; it will be compared against making no edit on held-out data",
+        }
+
+    def finish_round(self, note: str | None = None) -> dict[str, Any]:
+        self.finished = True
+        self.finish_note = (note or "")[:2000]
+        return {"ok": True, "candidates": len(self.candidates)}
+
+    # ------------------------------------------------------------------ brief
+    def overview_table(self) -> str:
+        lines = ["matrix        shape    ||W||_F   cap      sigma1   stable_rank  grad_norm(recent)"]
+        for n, W in self.weights.items():
+            _, S, _ = self.svd(n)
+            g = self.diag["recent_grad_norm"].get(n, float("nan"))
+            lines.append(
+                f"{n:<13} {W.shape[0]}x{W.shape[1]:<5} {np.linalg.norm(W):<9.4g} {self.caps[n]:<8.3g} "
+                f"{S[0]:<8.4g} {float((S**2).sum() / S[0] ** 2):<12.4g} {g:.3g}"
+            )
+        return "\n".join(lines)
+
+
+def _truncate(obj: Any, limit: int = 4000) -> Any:
+    import json
+
+    try:
+        text = json.dumps(obj, default=str)
+    except TypeError:
+        text = str(obj)
+    if len(text) <= limit:
+        return obj
+    return text[:limit] + f"... [{len(text) - limit} chars truncated]"
+
+
+__all__ = ["EditorWorkspace", "ToolError", "TOOL_SPECS", "INSPECTION_TOOLS", "LANGUAGE_REFERENCE", "validate_args"]
