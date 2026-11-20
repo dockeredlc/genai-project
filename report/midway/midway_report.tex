@@ -1,0 +1,255 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype,booktabs,amsmath,amssymb,hyperref,xcolor}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
+\newcommand{\todo}[1]{\textcolor{red!70!black}{[#1]}}
+
+\title{Do Weight Edits Survive Learning?\\[2pt]\large Repeated Weight-Space Programming During Training --- Midway Report}
+\author{Manaf Abdul \qquad Siyuan Tang \qquad Noelani Phillips\\[2pt]{\small 10-423/623/723 Generative AI, Fall 2026}}
+\date{November 20, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We study whether direct edits to a language model's weights, made \emph{during} training, survive further training.
+A small GPT-style student (3 layers, width 64, 3.4M parameters) trains on WikiText-2; at three points an editor proposes
+weight edits through a restricted workspace, and each candidate is judged either immediately or after a 50-step
+lookahead (TA-WSP). All infrastructure is built and tested, including bit-exact branching of the full training state.
+Pilot results so far: (i) gradient-direction edits are erased by training with a half-life of roughly 13--20 steps;
+(ii) edits that \emph{jump along the recent training trajectory} keep 16--45\% of their gain after 250 steps on every
+pilot seed, and the effect grows with a higher learning rate and with the number of edited matrices
+(up to $+0.0042$ nats after 250 steps); (iii) the largest jumps first \emph{hurt} and then help, exactly the case where
+lookahead selection should beat immediate selection. We describe the protocol changes these findings motivate.
+\end{abstract}
+
+\section{Recap of the question and setup}
+\textbf{Question.} If an editor writes changes directly into a model's weights while it trains, does the benefit last,
+or does continued optimization erase it? And does judging an edit after some further training (lookahead) choose
+better edits than judging it immediately?
+
+\textbf{Student and data.} A GPT-style decoder (3 layers, $d=64$, 4 heads, tied embeddings, 3,432,064 parameters),
+architecturally identical to the NiNo ``3-64'' language model~\cite{knyazev2025nino} and numerically equal to the
+Hugging Face GPT-2 implementation (max abs.\ difference $<10^{-5}$). WikiText-2 (raw)~\cite{merity2016wikitext},
+GPT-2 tokenizer~\cite{radford2019gpt2}, context 256, batch 32, AdamW~\cite{loshchilov2019adamw} (weight decay 0.01,
+constant learning rate), $T=2000$ updates. Held-out text is split by article into a \emph{selection} set (used to
+choose edits and settings) and an \emph{audit} set (used only for reported results); the test split is untouched
+until the protocol is frozen.
+
+\textbf{Editing rounds.} At steps 500, 1000 and 1500 the editor inspects the model through 10 tools
+(matrix statistics, singular vectors, training diagnostics, activation statistics, training examples, probe runs on
+training batches) under fixed budgets (20 inspections, 8 probe batches, 3 submissions; invalid submissions consume
+attempts). Each candidate is a patch $W \leftarrow W + \Delta W$ applied directly to the weights (not an adapter),
+with $\|\Delta W\|_F \le \rho\,\|W\|_F$. Candidates and a no-op are scored by held-out selection loss either
+right after the edit ($h=0$, \emph{immediate WSP}) or after $h=50$ further training steps (\emph{TA-WSP}); ties go to
+the no-op and the winner's 50 steps count toward $T$.
+
+\textbf{Exact branching (the ``twin test'').} The full training state (weights, AdamW moments, step, random-number
+state) is snapshotted, and minibatches and dropout masks are pure functions of (seed, step). Two branches from the same
+snapshot therefore see identical data and noise; with no edit they agree \emph{bit for bit} (verified by an automated
+self-test on Apple-silicon GPUs, after replacing a non-deterministic embedding backward). Any difference between an
+edited and an unedited twin is caused by the edit alone. We define the \emph{gain} after $u$ further steps as
+\[ G(u) = \mathrm{NLL}_{\text{sel}}(\text{no edit}, t+u) - \mathrm{NLL}_{\text{sel}}(\text{edit}, t+u), \]
+and the fraction \emph{kept} as $G(u)/G(0)$.
+
+\section{Status of the midway deliverables}
+\begin{center}\small
+\begin{tabular}{@{}p{0.33\linewidth}p{0.6\linewidth}@{}}
+\toprule
+Deliverable & Status \\ \midrule
+Replication comparison & NiNo WikiText-103 3-64 AdamW baseline running (seed 0); curve in Fig.~\ref{fig:curves}a. \\
+WikiText-2 baseline curves & Done: 5 learning rates $\times$ 3 pilot seeds (Fig.~\ref{fig:curves}b). \\
+Working three-round pilot & Done end to end with non-LLM editors (random, gradient, scripted) on 2 preview seeds.
+LLM editor implemented and its isolation verified on a live session; first live round scheduled for Nov.~21. \\
+Both selectors & Done: immediate vs.\ 50-step lookahead in Experiment A and on a shared frozen pool (Experiment B). \\
+Result-table skeletons & Tables~\ref{tab:skelA}--\ref{tab:skelB}. \\
+Code & 113 automated tests pass; private repository shared with the team. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Results so far}
+
+\begin{figure}[t]
+\centering
+\begin{minipage}[t]{0.49\linewidth}\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.93\linewidth,height=5.2cm,title={\small (a) NiNo replication (WikiText-103)},
+  xlabel={\small update}, ylabel={\small validation perplexity}, ymode=log, ymin=100, ymax=1500, log ticks with fixed point, ytick={100,150,200,300,500,1000},
+  xmin=0, xmax=14000, tick label style={font=\scriptsize}, label style={font=\small},
+  legend style={font=\scriptsize,at={(0.5,-0.32)},anchor=north,legend columns=1}]
+\addplot[thick,blue!70!black,mark=*,mark size=1pt] coordinates {(500,1310.07) (1000,652.24) (1500,491.08) (2000,414.66) (2500,366.10) (3000,331.81) (3500,304.15) (4000,281.68) (4500,263.91) (5000,246.87) (5500,233.32) (6000,220.88) (6500,210.84)};
+\addlegendentry{ours (seed 0, in progress)}
+\addplot[only marks,mark=star,mark size=4pt,red!70!black] coordinates {(13500,147)};
+\addlegendentry{NiNo: ppl 147 at 13.5k}
+\end{axis}
+\end{tikzpicture}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.49\linewidth}\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.93\linewidth,height=5.2cm,title={\small (b) WikiText-2 AdamW baselines},
+  xlabel={\small update}, ylabel={\small selection perplexity}, ymode=log, ymin=230, ymax=3000, log ticks with fixed point, ytick={250,300,400,500,750,1000,2000},
+  xmin=250, xmax=2000, tick label style={font=\scriptsize}, label style={font=\small},
+  legend style={font=\scriptsize,at={(0.5,-0.32)},anchor=north,legend columns=3,/tikz/every even column/.append style={column sep=3pt}},
+  cycle list={{gray,thick},{orange!80!black,thick},{teal,thick},{blue!70!black,thick},{red!75!black,very thick}}]
+\addplot+[mark=none] coordinates {(250,7966.1) (500,2737.8) (750,1769.3) (1000,1455.5) (1250,1168.5) (1500,968.5) (1750,843.4) (2000,760.5)};\addlegendentry{lr 1e-4}
+\addplot+[mark=none] coordinates {(250,2731.0) (500,1475.5) (750,989.4) (1000,775.1) (1250,663.5) (1500,595.7) (1750,548.8) (2000,516.4)};\addlegendentry{2e-4}
+\addplot+[mark=none] coordinates {(250,1489.5) (500,796.2) (750,610.7) (1000,525.0) (1250,473.9) (1500,437.5) (1750,405.5) (2000,381.4)};\addlegendentry{4e-4}
+\addplot+[mark=none] coordinates {(250,833.5) (500,546.1) (750,453.2) (1000,399.8) (1250,361.4) (1500,333.8) (1750,310.5) (2000,298.2)};\addlegendentry{8e-4}
+\addplot+[mark=none] coordinates {(250,597.9) (500,432.1) (750,370.6) (1000,328.6) (1250,303.3) (1500,287.7) (1750,271.9) (2000,269.6)};\addlegendentry{1.6e-3}
+\end{axis}
+\end{tikzpicture}
+\end{minipage}
+\caption{(a) Our replication of the NiNo AdamW baseline on WikiText-103 (constant lr $2\cdot10^{-4}$, context 1024),
+which NiNo reports reaches perplexity 147 after a median of 13,500 updates; the run is in progress
+(\todo{final number pending}). (b) Mean selection-set perplexity over 3 pilot seeds for each learning rate.}
+\label{fig:curves}
+\end{figure}
+
+\subsection{Replication}
+Our replication reproduces NiNo's data pipeline and training script (including its constant learning rate and its
+weight-decay grouping). At update 6,500 the validation perplexity is 210.8 and decreasing steadily
+(Fig.~\ref{fig:curves}a); the comparison with NiNo's 147 at 13,500 updates will be reported as soon as the run
+finishes. \todo{update with final perplexity / updates-to-147.}
+
+\subsection{WikiText-2 baselines and learning rate}
+Final selection perplexity after 2,000 updates is 760.5, 516.4, 381.4, 298.2 and 269.6 for learning rates
+$10^{-4}$, $2\cdot10^{-4}$, $4\cdot10^{-4}$, $8\cdot10^{-4}$ and $1.6\cdot10^{-3}$ (3 pilot seeds each).
+The best rate is still the largest tested, so the grid will be extended once more ($3.2\cdot10^{-3}$) before the
+protocol is frozen.
+
+\subsection{Three-round pilot with both selectors}
+With the proposal's original settings ($\rho=0.01$, lr $8\cdot10^{-4}$) every non-LLM condition ends within
+$10^{-4}$ nats of plain AdamW (audit perplexity 271.9 for all; preview seeds 201--202). The selectors still accepted
+many edits (random+lookahead 6/6 rounds, gradient+lookahead 3/6, random+immediate 6/6), but each by only
+$10^{-7}$--$10^{-5}$ nats, which is noise. On a shared frozen pool (Experiment B, $t=1000$), the two selectors disagreed:
+lookahead kept the no-op while immediate selection kept a gradient patch whose advantage had vanished 50 steps later.
+Two lessons: at $\rho=0.01$ edits are too small to matter, and a significance gate is needed (an edit must beat the
+no-op by at least 2 standard errors of the paired per-block difference).
+
+\subsection{Do edits survive training? The twin test}
+At $t=1000$ on each pilot seed we applied edits of several sizes and measured $G(u)$ for $u\in\{0,10,25,50,100,250\}$.
+Two edit families were compared: \emph{gradient} edits (the current training gradient, projected to the allowed
+form) and \emph{jump} edits that continue the recent trajectory, $\Delta W \propto W_{1000}-W_{500}$. Between steps 500
+and 1000 the most-moved matrices changed by 71\% of their norm, and a rank-2 approximation captures only 23--28\% of
+that movement, so jumps were tested at rank 2 and at full rank. Table~\ref{tab:twin} summarizes.
+
+\begin{table}[t]
+\centering\small
+\caption{Twin test at $t=1000$: gain over the unedited twin (nats on the selection set, mean of 3 pilot seeds) right
+after the edit, and 50 and 250 updates later. Size is $\|\Delta W\|_F/\|W\|_F$ per edited matrix.
+``All seeds $>0$'' refers to $G(250)$.}
+\label{tab:twin}
+\begin{tabular}{@{}llllrrrrc@{}}
+\toprule
+lr & edit & rank & matrices & size & $G(0)$ & $G(50)$ & $G(250)$ & all seeds $>0$ \\ \midrule
+8e-4   & gradient & 2    & 2  & 3\%  & $+0.00152$ & $-0.00003$ & $+0.00005$ & no \\
+8e-4   & gradient & full & 2  & 5\%  & $+0.00188$ & $+0.00004$ & $+0.00009$ & -- \\
+8e-4   & jump     & 2    & 2  & 3\%  & $+0.00029$ & $+0.00001$ & $+0.00000$ & -- \\
+8e-4   & jump     & full & 2  & 10\% & $+0.00125$ & $+0.00030$ & $+0.00025$ & yes \\
+8e-4   & jump     & full & 2  & 30\% & $+0.00126$ & $+0.00055$ & $+0.00056$ & yes \\
+8e-4   & jump     & full & 18 & 10\% & $-0.01245$ & $+0.00470$ & $+0.00314$ & yes \\
+8e-4   & jump     & full & 18 & 15\% & $-0.03256$ & $+0.00602$ & $+0.00423$ & yes \\ \midrule
+1.6e-3 & gradient & 2    & 2  & 5\%  & $+0.00273$ & $-0.00029$ & $+0.00005$ & no \\
+1.6e-3 & jump     & full & 2  & 10\% & $+0.00231$ & $+0.00074$ & $+0.00036$ & yes \\
+1.6e-3 & jump     & full & 2  & 30\% & $+0.00394$ & $+0.00175$ & $+0.00089$ & yes \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Gradient edits are erased.} Every helpful gradient edit keeps only 3--4\% of its gain after 250 updates,
+whatever its size or rank; half of the gain is gone after about 13--20 updates and essentially all of it by update 50.
+A gradient edit pushes in directions where training is already moving fast, so the unedited twin catches up.
+
+\textbf{Full-rank trajectory jumps survive.} Jumps along the recent trajectory keep 16--45\% of their gain after 250
+updates, at every size and on every pilot seed, and the gain stops shrinking after about 50 updates: the model keeps
+a head start rather than a transient bump. Rank-2 jumps do not survive, consistent with most of the trajectory lying
+outside its top two singular directions.
+
+\textbf{Not an artifact of a small learning rate.} Because $8\cdot10^{-4}$ was at the edge of the learning-rate grid,
+a jump could merely compensate for cautious training. At $1.6\cdot10^{-3}$, which trains better, the lasting gain of
+jumps \emph{increases} ($+0.00089$ vs.\ $+0.00056$ nats) while gradient edits still vanish.
+
+\textbf{Scale, and why lookahead matters.} Jumping in all 18 editable matrices multiplies the lasting gain roughly
+8-fold ($+0.0031$ to $+0.0042$ nats after 250 updates, i.e.\ 0.3--0.4\% perplexity from a single edit), but these
+edits make the loss \emph{worse} immediately ($G(0)<0$) and better within 50 updates. An immediate selector would
+reject exactly the edits that last; a 50-step lookahead accepts them. This is direct pilot evidence for the proposal's
+second hypothesis.
+
+\section{Protocol changes (agreed by the team)}
+\begin{enumerate}\itemsep 1pt
+\item \textbf{Edit size and gate.} The proposal's calibration rule selected no $\rho$ in $\{0.01,0.03,0.1,0.3\}$
+(edits up to 0.1 were below seed-to-seed noise; 0.3 was harmful). We use $\rho=0.1$ with the 2-standard-error
+significance gate, and report this as a deviation.
+\item \textbf{Learning rate.} $1.6\cdot10^{-3}$ (or $3.2\cdot10^{-3}$ if the extended pilot prefers it).
+\item \textbf{Edit form.} Full-rank edits and up to all 18 matrices per patch, instead of rank $\le 2$ and $\le 2$
+matrices, because the only edits found to survive are full-rank and grow with coverage.
+\item \textbf{New baseline and tool.} A ``jump+lookahead'' condition (trajectory extrapolation, no LLM), and a new
+workspace tool that shows the editor how each matrix moved since the previous round, so the LLM editor can propose
+jumps.
+\item \textbf{LLM editor.} The editor will be an OpenAI GPT model run through the Codex CLI on the team's ChatGPT plan,
+instead of Claude through the API (cost). It runs inside a Docker container that holds only the CLI and a bridge to
+the 10 workspace tools: no project files, data or results are visible to it; budgets and checks are enforced in the
+training process; and a round fails closed if the session exposes anything else. Prompts, tools and budgets are
+unchanged, and every transcript is archived.
+\end{enumerate}
+
+\section{Result-table skeletons}
+\begin{table}[h]
+\centering\small
+\caption{Experiment A (5 evaluation seeds, audit set). Improvement is AdamW minus condition (positive = better),
+paired over seeds with a 95\% CI and an exact sign-flip test.}
+\label{tab:skelA}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Condition & ppl & $\Delta$NLL vs AdamW [95\% CI] & rel.\ ppl gain & $p$ & edits kept & editor tokens & compute \\ \midrule
+AdamW                       & -- & --  & -- & -- & -- & -- & -- \\
+AdamW, compute-matched      & -- & --  & -- & -- & -- & -- & -- \\
+Immediate WSP (LLM, $h=0$)  & -- & --  & -- & -- & --/15 & -- & -- \\
+TA-WSP (LLM, $h=50$)        & -- & --  & -- & -- & --/15 & -- & -- \\
+Random + lookahead          & -- & --  & -- & -- & --/15 & 0 & -- \\
+Gradient + lookahead        & -- & --  & -- & -- & --/15 & 0 & -- \\
+Jump + lookahead (new)      & -- & --  & -- & -- & --/15 & 0 & -- \\
+Jump + immediate (new)      & -- & --  & -- & -- & --/15 & 0 & -- \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\caption{Experiment B (shared checkpoint $t=1000$, frozen candidate pool). $G(u)$ in nats; twins are
+location- and singular-value-preserving randomizations of each patch.}
+\label{tab:skelB}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Pool & $G(0)$ & $G(50)$ & $G(250)$ & $G(1000)$ & patch $-$ twin, $G(1000)$ & selectors agree \\ \midrule
+LLM      & -- & -- & -- & -- & -- & -- \\
+Gradient & -- & -- & -- & -- & -- & -- \\
+Jump     & -- & -- & -- & -- & -- & -- \\
+Random   & -- & -- & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Plan and risks}
+\textbf{Nov.\ 21:} GPT editor in its container, one live round, extended learning-rate pilot, all-matrix jumps at the
+chosen learning rate; then freeze the protocol (configuration, prompts, tools, code and data hashes).
+\textbf{Nov.\ 21--27:} Experiment A on evaluation seeds 1--5 and Experiment B; compute-matched AdamW.
+\textbf{Nov.\ 28--Dec.\ 3:} analysis and the persistence ($G(u)$) study. \textbf{Dec.\ 4:} poster. \textbf{Dec.\ 10:} report and code.
+
+\textbf{Risks.} (1) Pilot effects come from 3 seeds; the frozen evaluation uses 5 untouched seeds.
+(2) The LLM editor may simply rediscover the jump heuristic; the jump baseline makes this measurable.
+(3) Subscription usage limits may slow LLM rounds; runs resume from a checkpoint before each round.
+(4) The main hypothesis (1\% perplexity gain) remains ambitious; the persistence results are informative regardless.
+
+\begin{thebibliography}{9}\small
+\bibitem{knyazev2025nino} B.~Knyazev et al. Accelerating training with neuron interaction and nowcasting networks. \emph{ICLR}, 2025.
+\bibitem{merity2016wikitext} S.~Merity, C.~Xiong, J.~Bradbury, R.~Socher. Pointer sentinel mixture models. arXiv:1609.07843, 2016.
+\bibitem{radford2019gpt2} A.~Radford et al. Language models are unsupervised multitask learners. OpenAI report, 2019.
+\bibitem{loshchilov2019adamw} I.~Loshchilov, F.~Hutter. Decoupled weight decay regularization. \emph{ICLR}, 2019.
+\end{thebibliography}
+\end{document}
