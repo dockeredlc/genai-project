@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 T=".venv/bin/tawsp"
-COMMON=(--config configs/wt2_main.json --set train.eval_every=250 --lr 8e-4 --horizons 0,10,25,50,100,250)
+COMMON=(--config "${CFG:-configs/pilot_v1.json}" --set train.eval_every=250 --lr 8e-4 --horizons 0,10,25,50,100,250)
 echo "== 1/3 rank 2: gradient vs trajectory, rho 0.03,0.1,0.3 =="
 $T pilot-rho "${COMMON[@]}" --rhos 0.03,0.1,0.3 --families gradient,trajectory --report-name jump_rank2
 echo "== 2/3 rank 2: bigger trajectory jumps, rho 0.6 =="

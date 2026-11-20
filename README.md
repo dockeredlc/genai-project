@@ -35,6 +35,7 @@ src/tawsp/
 
 | What | Where |
 |---|---|
+| **Runbook: how to reproduce every result** | `report/runbook/runbook.pdf`; one command: `bash scripts/reproduce_all.sh` |
 | Midway report (PDF + LaTeX) | `report/midway/midway_report.pdf`, `.tex`; architecture figures in `figs_arch.tex` |
 | Figure data (regenerate after new runs) | `uv run python scripts/midway_figures.py` writes `report/midway/figdata.tex`; then `latexmk -pdf` in `report/midway/` |
 | Interactive review page | `report/tawsp_review.html` (open in a browser; rebuild with `uv run python scripts/build_review.py`) |

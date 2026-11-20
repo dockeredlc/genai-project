@@ -24,7 +24,7 @@
 \hypersetup{colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black}
 \newcommand{\todo}[1]{\textcolor{red!70!black}{[#1]}}
 
-\title{Do Weight Edits Survive Learning?\\[2pt]\large Repeated Weight-Space Programming During Training --- Midway Report}
+\title{Do Weight Edits Survive Learning?\\[2pt]\large Repeated Weight-Space Programming During Training\\[2pt]\normalsize Midway Report}
 \author{Manaf Abdul \qquad Siyuan Tang \qquad Noelani Phillips\\[2pt]{\small 10-423/623/723 Generative AI, Fall 2026}}
 \date{November 20, 2026}
 
@@ -33,52 +33,54 @@
 
 \begin{abstract}
 We study whether direct edits to a language model's weights, made \emph{during} training, survive further training.
-A small GPT-style student (3 layers, width 64, 3.4M parameters) trains on WikiText-2; at three points an editor proposes
-weight edits through a restricted workspace, and each candidate is judged either immediately or after a 50-step
-lookahead (TA-WSP). All infrastructure is built and tested, including bit-exact branching of the full training state, and our
-training setup reproduces the published NiNo baseline (perplexity 147 within 14{,}000 vs.\ 13{,}500 updates).
-Pilot results so far: (i) gradient-direction edits are erased by training with a half-life of roughly 13--20 steps;
-(ii) edits that \emph{jump along the recent training trajectory} keep 16--45\% of their gain after 250 steps on every
-pilot seed, and the effect grows with a higher learning rate and with the number of edited matrices
-(up to $+0.0042$ nats after 250 steps); (iii) the largest jumps first \emph{hurt} and then help, exactly the case where
-lookahead selection should beat immediate selection. We describe the protocol changes these findings motivate.
+A 3.4M-parameter GPT-style student trains on WikiText-2. At three points an editor proposes weight edits through a
+restricted workspace, and each candidate is judged either right away or after 50 more training steps (TA-WSP). The
+infrastructure is complete and tested, including bit-exact branching of the full training state, and our training
+setup reproduces the published NiNo baseline, reaching perplexity 147 after 14{,}000 updates against NiNo's 13{,}500.
+The pilot results are threefold. Edits along the training gradient are erased within about 50 steps and lose half
+their gain in 13 to 20 steps. Edits that \emph{jump along the recent training trajectory} keep 16 to 45\% of their gain
+after 250 steps on every pilot seed, and the effect grows at a higher learning rate and when more matrices are edited,
+reaching 0.0042 nats. The largest jumps hurt at first and help later, which is the case where lookahead selection
+should beat immediate selection. We close with the protocol changes these results motivate.
 \end{abstract}
 
-\section{Recap of the question and setup}
+\section{Question and setup}
 \textbf{Question.} If an editor writes changes directly into a model's weights while it trains, does the benefit last,
-or does continued optimization erase it? And does judging an edit after some further training (lookahead) choose
-better edits than judging it immediately?
+or does continued optimization erase it? And does judging an edit after some further training, which we call
+lookahead, choose better edits than judging it immediately?
 
-\textbf{Student and data.} Figure~\ref{fig:arch} summarizes the method. A GPT-style decoder (Fig.~\ref{fig:model}) (3 layers, $d=64$, 4 heads, tied embeddings, 3,432,064 parameters),
-architecturally identical to the NiNo ``3-64'' language model~\cite{knyazev2025nino} and numerically equal to the
-Hugging Face GPT-2 implementation (max abs.\ difference $<10^{-5}$). WikiText-2 (raw)~\cite{merity2016wikitext},
-GPT-2 tokenizer~\cite{radford2019gpt2}, context 256, batch 32, AdamW~\cite{loshchilov2019adamw} (weight decay 0.01,
-constant learning rate), $T=2000$ updates. Held-out text is split by article into a \emph{selection} set (used to
-choose edits and settings) and an \emph{audit} set (used only for reported results); the test split is untouched
-until the protocol is frozen.
+\textbf{Student and data.} Figure~\ref{fig:arch} summarizes the method. The student is a GPT-style decoder with
+3 layers, width 64, 4 heads and tied embeddings, 3{,}432{,}064 parameters in total (Fig.~\ref{fig:model}). It is
+architecturally identical to the NiNo 3-64 language model~\cite{knyazev2025nino} and matches the Hugging Face GPT-2
+implementation to within $10^{-5}$. We train on raw WikiText-2~\cite{merity2016wikitext} with the GPT-2
+tokenizer~\cite{radford2019gpt2}, context length 256, batch size 32 and AdamW~\cite{loshchilov2019adamw} with weight
+decay 0.01 and a constant learning rate, for $T=2000$ updates. Held-out text is split by article into a
+\emph{selection} set, which chooses edits and settings, and an \emph{audit} set, which is used only for reported
+results. The test split stays untouched until the protocol is frozen.
 
-\textbf{Editing rounds.} At steps 500, 1000 and 1500 the editor inspects the model through 10 tools
-(matrix statistics, singular vectors, training diagnostics, activation statistics, training examples, probe runs on
-training batches) under fixed budgets (20 inspections, 8 probe batches, 3 submissions; invalid submissions consume
-attempts). Each candidate is a patch $W \leftarrow W + \Delta W$ applied directly to the weights (not an adapter),
-with $\|\Delta W\|_F \le \rho\,\|W\|_F$. Candidates and a no-op (Fig.~\ref{fig:arch}a) are scored by held-out selection loss either
-right after the edit ($h=0$, \emph{immediate WSP}) or after $h=50$ further training steps (\emph{TA-WSP}); ties go to
-the no-op and the winner's 50 steps count toward $T$.
+\textbf{Editing rounds.} At steps 500, 1000 and 1500 the editor inspects the model through 10 tools that report matrix
+statistics, singular vectors, training diagnostics, activation statistics and training examples, and that can run
+probes on training batches. Budgets are fixed at 20 inspections, 8 probe batches and 3 submissions, and invalid
+submissions count against the budget. Each candidate is a patch $W \leftarrow W + \Delta W$ written directly into the
+weights rather than into an adapter, with $\|\Delta W\|_F \le \rho\,\|W\|_F$. Candidates and a no-op
+(Fig.~\ref{fig:arch}a) are scored by selection loss, either right after the edit ($h=0$, \emph{immediate WSP}) or
+after $h=50$ more training steps (\emph{TA-WSP}). Ties go to the no-op, and the winner's 50 steps count toward $T$.
 
-\textbf{Exact branching (the ``twin test'').} The full training state (weights, AdamW moments, step, random-number
-state) is snapshotted, and minibatches and dropout masks are pure functions of (seed, step). Two branches from the same
-snapshot therefore see identical data and noise; with no edit they agree \emph{bit for bit} (verified by an automated
-self-test on Apple-silicon GPUs, after replacing a non-deterministic embedding backward). Any difference between an
-edited and an unedited twin is caused by the edit alone. We define the \emph{gain} after $u$ further steps as
+\textbf{Exact branching.} We snapshot the full training state, including weights, AdamW moments, step and
+random-number state, and make minibatches and dropout masks pure functions of seed and step. Two branches from the
+same snapshot therefore see identical data and noise. Without an edit they agree \emph{bit for bit}, which an
+automated self-test verifies on Apple-silicon GPUs after we replaced a non-deterministic embedding backward pass. Any
+difference between an edited branch and its unedited twin is therefore caused by the edit, and we call this
+comparison the \emph{twin test}. The \emph{gain} after $u$ further steps is
 \[ G(u) = \mathrm{NLL}_{\text{sel}}(\text{no edit}, t+u) - \mathrm{NLL}_{\text{sel}}(\text{edit}, t+u), \]
-and the fraction \emph{kept} as $G(u)/G(0)$.
+and the fraction \emph{kept} is $G(u)/G(0)$.
 
 \input{figs_arch}
 
 \section{Related work}
 \textbf{Model editing.} ROME~\cite{meng2022rome} and MEMIT~\cite{meng2023memit} write targeted changes directly into
-the weights of a \emph{trained} model, typically low-rank updates to MLP matrices, and evaluate them without further
-training. We ask the complementary question: what happens to a direct weight edit when optimization continues.
+the weights of a \emph{trained} model, usually as low-rank updates to MLP matrices, and evaluate them without
+further training. We ask the complementary question: what happens to a direct weight edit when optimization continues.
 Unlike adapter methods such as LoRA~\cite{hu2022lora}, our edits are merged into the weights and must coexist with
 the optimizer's ongoing updates.
 \textbf{Jumping ahead in weight space.} Weight nowcasting~\cite{jang2023wnn} and NiNo~\cite{knyazev2025nino}
@@ -97,9 +99,9 @@ and every candidate is judged against an exact no-op twin, so any benefit can be
 Deliverable & Status \\ \midrule
 Replication comparison & Done (seed 0): perplexity 147 reached by update 14{,}000 vs.\ NiNo's 13{,}500 (Fig.~\ref{fig:curves}a). \\
 WikiText-2 baseline curves & Done: 5 learning rates $\times$ 3 pilot seeds (Fig.~\ref{fig:curves}b). \\
-Working three-round pilot & Done end to end with non-LLM editors (random, gradient, scripted) on 2 preview seeds.
+Working three-round pilot & Done end to end with random, gradient and scripted editors on 2 preview seeds.
 The sandboxed LLM-editor harness is implemented and its isolation was verified on a live session; the GPT editor reuses it and runs its first live round on Nov.~21. \\
-Both selectors & Done: immediate vs.\ 50-step lookahead in Experiment A and on a shared frozen pool (Experiment B). \\
+Both selectors & Done for immediate and 50-step lookahead selection, in Experiment A and on the shared frozen pool of Experiment B. \\
 Result-table skeletons & Tables~\ref{tab:skelA}--\ref{tab:skelB}. \\
 Code & 113 automated tests pass; private repository shared with the team. \\
 \bottomrule
@@ -142,48 +144,48 @@ Code & 113 automated tests pass; private repository shared with the team. \\
 \node[right,font=\scriptsize,text=cInk,yshift=-3pt] at (axis cs:2000,\lrfinalE) {1.6e-3};
 \end{axis}
 \end{tikzpicture}}
-\caption{\textbf{Baselines.} (a) Replication of the NiNo AdamW baseline on WikiText-103 (constant lr $2\cdot10^{-4}$,
-context 1024; NiNo reports perplexity 147 after a median of 13{,}500 updates); seed 0; the dot marks
-the final evaluation (update 14{,}000). (b) Mean selection-set perplexity over 3 pilot seeds
-(final values \lrfinalA, \lrfinalB, \lrfinalC, \lrfinalD, \lrfinalE).
-}
+\caption{\textbf{Baselines.} (a) Our replication of the NiNo AdamW baseline on WikiText-103 with constant learning
+rate $2\cdot10^{-4}$ and context 1024, seed 0. NiNo reports perplexity 147 after a median of 13{,}500 updates, and the
+dot marks our final evaluation at update 14{,}000. (b) Mean selection-set perplexity over 3 pilot seeds. Final values
+are \lrfinalA, \lrfinalB, \lrfinalC, \lrfinalD\ and \lrfinalE.}
 \label{fig:curves}
 \end{figure}
 
 \subsection{Replication}
-Our replication reproduces NiNo's data pipeline and training script (including its constant learning rate and its
-weight-decay grouping). Seed 0 reaches validation perplexity 147.4 at update 13{,}500 and 145.6 at update 14{,}000,
-so it crosses NiNo's target of 147 between those two evaluations, against NiNo's reported median of 13{,}500
-updates (Fig.~\ref{fig:curves}a). Our training setup therefore reproduces the published baseline within one
-evaluation interval (500 updates, 3.7\%); seeds 1--2 will be run alongside the main study.
+We reproduce NiNo's data pipeline and training script, including its constant learning rate and its weight-decay
+grouping. Seed 0 reaches validation perplexity 147.4 at update 13{,}500 and 145.6 at update 14{,}000, so it crosses
+NiNo's target of 147 between those two evaluations. NiNo reports a median of 13{,}500 updates (Fig.~\ref{fig:curves}a),
+so our setup reproduces the published baseline to within one evaluation interval of 500 updates. Seeds 1 and 2 will
+run alongside the main study.
 
 \subsection{WikiText-2 baselines and learning rate}
-Final selection perplexity after 2,000 updates is 760.5, 516.4, 381.4, 298.2 and 269.6 for learning rates
-$10^{-4}$, $2\cdot10^{-4}$, $4\cdot10^{-4}$, $8\cdot10^{-4}$ and $1.6\cdot10^{-3}$ (3 pilot seeds each).
-The best rate is still the largest tested, so the grid will be extended once more ($3.2\cdot10^{-3}$) before the
-protocol is frozen.
+After 2{,}000 updates the selection perplexity is 760.5, 516.4, 381.4, 298.2 and 269.6 for learning rates $10^{-4}$,
+$2\cdot10^{-4}$, $4\cdot10^{-4}$, $8\cdot10^{-4}$ and $1.6\cdot10^{-3}$, averaged over 3 pilot seeds. The best rate is
+still the largest one tested, so we will extend the grid once more, to $3.2\cdot10^{-3}$, before freezing the protocol.
 
 \subsection{Three-round pilot with both selectors}
-With the proposal's original settings ($\rho=0.01$, lr $8\cdot10^{-4}$) every non-LLM condition ends within
-$10^{-4}$ nats of plain AdamW (audit perplexity 271.9 for all; preview seeds 201--202). The selectors still accepted
-many edits (random+lookahead 6/6 rounds, gradient+lookahead 3/6, random+immediate 6/6), but each by only
-$10^{-7}$--$10^{-5}$ nats, which is noise. On a shared frozen pool (Experiment B, $t=1000$), the two selectors disagreed:
-lookahead kept the no-op while immediate selection kept a gradient patch whose advantage had vanished 50 steps later.
-Two lessons: at $\rho=0.01$ edits are too small to matter, and a significance gate is needed (an edit must beat the
-no-op by at least 2 standard errors of the paired per-block difference).
+With the proposal's original settings, $\rho=0.01$ and learning rate $8\cdot10^{-4}$, every non-LLM condition ends
+within $10^{-4}$ nats of plain AdamW, with audit perplexity 271.9 for all of them on preview seeds 201 and 202. The
+selectors still accepted many edits: 6 of 6 rounds for random edits with lookahead, 3 of 6 for gradient edits with
+lookahead and 6 of 6 for random edits with immediate selection. Each of these edits won by only $10^{-7}$ to
+$10^{-5}$ nats, which is noise. On a shared frozen pool at $t=1000$, which is Experiment B, the two selectors
+disagreed. Lookahead kept the no-op, while immediate selection kept a gradient patch whose advantage had disappeared
+50 steps later. We draw two lessons. At $\rho=0.01$ edits are too small to matter, and selection needs a significance
+gate that requires an edit to beat the no-op by at least two standard errors of the paired per-block difference.
 
 \subsection{Do edits survive training? The twin test}
 At $t=1000$ on each pilot seed we applied edits of several sizes and measured $G(u)$ for $u\in\{0,10,25,50,100,250\}$.
-Two edit families were compared: \emph{gradient} edits (the current training gradient, projected to the allowed
-form) and \emph{jump} edits that continue the recent trajectory, $\Delta W \propto W_{1000}-W_{500}$. Between steps 500
-and 1000 the most-moved matrices changed by 71\% of their norm, and a rank-2 approximation captures only 23--28\% of
-that movement, so jumps were tested at rank 2 and at full rank. Table~\ref{tab:twin} summarizes.
+We compared two families. \emph{Gradient} edits follow the current training gradient, projected to the allowed form.
+\emph{Jump} edits continue the recent trajectory, $\Delta W \propto W_{1000}-W_{500}$. Between steps 500 and 1000 the
+most-moved matrices changed by 71\% of their norm, and a rank-2 approximation captures only 23 to 28\% of that
+movement, so we tested jumps both at rank 2 and at full rank. Table~\ref{tab:twin} and Fig.~\ref{fig:survival}
+summarize the results.
 
 \begin{table}[t]
 \centering\small
-\caption{Twin test at $t=1000$: gain over the unedited twin (nats on the selection set, mean of 3 pilot seeds) right
-after the edit, and 50 and 250 updates later. Size is $\|\Delta W\|_F/\|W\|_F$ per edited matrix.
-``All seeds $>0$'' refers to $G(250)$.}
+\caption{Twin test at $t=1000$. Gain over the unedited twin in nats on the selection set, averaged over 3 pilot seeds,
+right after the edit and 50 and 250 updates later. Size is $\|\Delta W\|_F/\|W\|_F$ for each edited matrix, and the
+last column refers to $G(250)$.}
 \label{tab:twin}
 \begin{tabular}{@{}llllrrrrc@{}}
 \toprule
@@ -241,12 +243,12 @@ lr & edit & rank & matrices & size & $G(0)$ & $G(50)$ & $G(250)$ & all seeds $>0
 \node[anchor=west,font=\scriptsize,text=cInk,align=left] at (axis cs:250,\gJumpAllend) {$+$\gJumpAllend};
 \end{axis}
 \end{tikzpicture}}
-\caption{\textbf{Which edits survive training.} Gain over the exact unedited twin, $G(u)$, at $t=1000$; thick lines are
-means, thin lines individual pilot seeds; sizes are $\|\Delta W\|_F/\|W\|_F$. (a) Gradient edits and rank-2 jumps are
-erased within about 50 updates; full-rank jumps along the training trajectory keep a lasting lead. Panel (a) is
-clipped at $1.65\cdot10^{-3}$: on one seed the gradient and full-rank-jump edits start higher (4.3 and 3.0). (b) Jumping in
-every matrix hurts at first and then gives the largest lasting gain: an immediate selector would reject it, a
-50-update lookahead keeps it.}
+\caption{\textbf{Which edits survive training.} Gain over the exact unedited twin, $G(u)$, at $t=1000$. Thick lines
+are means and thin lines are individual pilot seeds. Sizes are relative Frobenius norms. (a) Gradient edits and rank-2
+jumps are erased within about 50 updates, while full-rank jumps along the training trajectory keep a lasting lead. The
+axis stops at $1.65\cdot10^{-3}$, since on one seed the gradient and full-rank-jump edits start higher, at 4.3 and 3.0.
+(b) Jumping in every matrix hurts at first and then gives the largest lasting gain. An immediate selector would reject
+it, and a 50-update lookahead keeps it.}
 \label{fig:survival}
 \end{figure}
 
@@ -269,54 +271,54 @@ every matrix hurts at first and then gives the largest lasting gain: an immediat
 \node[anchor=west,font=\scriptsize,text=cInk] at (axis cs:1.45,4) {\cGradLoval};
 \end{axis}
 \end{tikzpicture}
-\caption{\textbf{Learning-rate control.} If jumps only compensated for a too-small learning rate, their lasting gain
-would shrink at the better rate ($1.6\cdot10^{-3}$). It grows instead, positive on every seed, while gradient edits
-stay near zero with mixed signs.}
+\caption{\textbf{Learning-rate control.} If jumps only made up for a learning rate that was too small, their lasting
+gain would shrink at the better rate of $1.6\cdot10^{-3}$. It grows instead and stays positive on every seed, while
+gradient edits stay near zero with mixed signs.}
 \label{fig:lrcontrol}
 \end{figure}
 
-\textbf{Gradient edits are erased.} Every helpful gradient edit keeps only 3--4\% of its gain after 250 updates,
-whatever its size or rank; half of the gain is gone after about 13--20 updates and essentially all of it by update 50.
-A gradient edit pushes in directions where training is already moving fast, so the unedited twin catches up.
+\textbf{Gradient edits are erased.} Every helpful gradient edit keeps only 3 to 4\% of its gain after 250 updates,
+whatever its size or rank. Half the gain is gone after about 13 to 20 updates and nearly all of it by update 50. A
+gradient edit pushes in directions where training already moves fast, so the unedited twin catches up.
 
-\textbf{Full-rank trajectory jumps survive.} Jumps along the recent trajectory keep 16--45\% of their gain after 250
-updates, at every size and on every pilot seed, and the gain stops shrinking after about 50 updates: the model keeps
-a head start rather than a transient bump. Rank-2 jumps do not survive, consistent with most of the trajectory lying
-outside its top two singular directions.
+\textbf{Full-rank trajectory jumps survive.} Jumps along the recent trajectory keep 16 to 45\% of their gain after
+250 updates, at every size and on every pilot seed, and the gain stops shrinking after about 50 updates. The model
+keeps a head start rather than a passing bump. Rank-2 jumps do not survive, which fits the observation that most of
+the trajectory lies outside its top two singular directions.
 
-\textbf{Not an artifact of a small learning rate.} Because $8\cdot10^{-4}$ was at the edge of the learning-rate grid,
-a jump could merely compensate for cautious training. At $1.6\cdot10^{-3}$, which trains better, the lasting gain of
-jumps \emph{increases} ($+0.00089$ vs.\ $+0.00056$ nats) while gradient edits still vanish (Fig.~\ref{fig:lrcontrol}).
+\textbf{Not an artifact of a small learning rate.} Because $8\cdot10^{-4}$ sat at the edge of the learning-rate grid,
+a jump could simply be compensating for cautious training. At $1.6\cdot10^{-3}$, which trains better, the lasting gain
+of jumps grows from 0.00056 to 0.00089 nats while gradient edits still vanish (Fig.~\ref{fig:lrcontrol}).
 
-\textbf{Scale, and why lookahead matters.} Jumping in all 18 editable matrices multiplies the lasting gain roughly
-8-fold ($+0.0031$ to $+0.0042$ nats after 250 updates, i.e.\ 0.3--0.4\% perplexity from a single edit), but these
-edits make the loss \emph{worse} immediately ($G(0)<0$) and better within 50 updates. An immediate selector would
-reject exactly the edits that last; a 50-step lookahead accepts them. This is direct pilot evidence for the proposal's
+\textbf{Scale, and why lookahead matters.} Jumping in all 18 editable matrices raises the lasting gain about
+eightfold, to between 0.0031 and 0.0042 nats after 250 updates, or 0.3 to 0.4\% perplexity from a single edit. These
+edits make the loss \emph{worse} at first, with $G(0)<0$, and better within 50 updates. An immediate selector would
+reject the edits that last, while a 50-step lookahead accepts them. This is direct pilot evidence for the proposal's
 second hypothesis.
 
-\section{Protocol changes (agreed by the team)}
+\section{Protocol changes agreed by the team}
 \begin{enumerate}\itemsep 1pt
-\item \textbf{Edit size and gate.} The proposal's calibration rule selected no $\rho$ in $\{0.01,0.03,0.1,0.3\}$
-(edits up to 0.1 were below seed-to-seed noise; 0.3 was harmful). We use $\rho=0.1$ with the 2-standard-error
-significance gate, and report this as a deviation.
-\item \textbf{Learning rate.} $1.6\cdot10^{-3}$ (or $3.2\cdot10^{-3}$ if the extended pilot prefers it).
-\item \textbf{Edit form.} Full-rank edits and up to all 18 matrices per patch, instead of rank $\le 2$ and $\le 2$
-matrices, because the only edits found to survive are full-rank and grow with coverage.
-\item \textbf{New baseline and tool.} A ``jump+lookahead'' condition (trajectory extrapolation, no LLM), and a new
-workspace tool that shows the editor how each matrix moved since the previous round, so the LLM editor can propose
-jumps.
-\item \textbf{LLM editor.} The editor will be an OpenAI GPT model run through the Codex CLI on the team's ChatGPT plan,
-instead of Claude through the API (cost). It runs inside a Docker container that holds only the CLI and a bridge to
-the 10 workspace tools: no project files, data or results are visible to it; budgets and checks are enforced in the
-training process; and a round fails closed if the session exposes anything else. Prompts and budgets are unchanged
-(apart from the new movement tool), and every transcript is archived.
+\item \textbf{Edit size and gate.} The proposal's calibration rule selected none of $\rho\in\{0.01,0.03,0.1,0.3\}$:
+edits up to 0.1 stayed below seed-to-seed noise, and 0.3 was harmful. We use $\rho=0.1$ with the two-standard-error
+gate and report this as a deviation.
+\item \textbf{Learning rate.} We use $1.6\cdot10^{-3}$, or $3.2\cdot10^{-3}$ if the extended pilot prefers it.
+\item \textbf{Edit form.} Patches may be full rank and may touch all 18 matrices, instead of rank at most 2 on at
+most 2 matrices, because the only edits we found to survive are full rank and their effect grows with coverage.
+\item \textbf{New baseline and tool.} We add a jump-with-lookahead condition that extrapolates the trajectory without
+an LLM, and a workspace tool that shows the editor how each matrix moved since the previous round, so that the LLM can
+propose jumps too.
+\item \textbf{LLM editor.} To reduce cost, the editor will be an OpenAI GPT model run through the Codex CLI on the
+team's ChatGPT plan instead of Claude through the API. It runs in a Docker container that holds only the CLI and a
+bridge to the workspace tools, so no project files, data or results are visible to it. The training process enforces
+every budget and check, and a round fails closed if the session exposes anything else. Prompts and budgets are
+otherwise unchanged, and every transcript is archived.
 \end{enumerate}
 
 \section{Result-table skeletons}
 \begin{table}[h]
 \centering\small
-\caption{Experiment A (5 evaluation seeds, audit set). Improvement is AdamW minus condition (positive = better),
-paired over seeds with a 95\% CI and an exact sign-flip test.}
+\caption{Experiment A on 5 evaluation seeds, audit set. Improvement is AdamW minus condition, so positive is better,
+paired over seeds with a 95\% confidence interval and an exact sign-flip test.}
 \label{tab:skelA}
 \resizebox{\linewidth}{!}{%
 \begin{tabular}{@{}lccccccc@{}}
@@ -336,8 +338,8 @@ Jump + immediate (new)      & -- & --  & -- & -- & --/15 & 0 & -- \\
 
 \begin{table}[h]
 \centering\small
-\caption{Experiment B (shared checkpoint $t=1000$, frozen candidate pool). $G(u)$ in nats; twins are
-location- and singular-value-preserving randomizations of each patch.}
+\caption{Experiment B at the shared checkpoint $t=1000$ with a frozen candidate pool. $G(u)$ is in nats. Twins are
+randomized copies of each patch that keep its location and singular values.}
 \label{tab:skelB}
 \begin{tabular}{@{}lcccccc@{}}
 \toprule
@@ -351,15 +353,16 @@ Random   & -- & -- & -- & -- & -- & -- \\
 \end{table}
 
 \section{Plan and risks}
-\textbf{Nov.\ 21:} GPT editor in its container, one live round, extended learning-rate pilot, all-matrix jumps at the
-chosen learning rate; then freeze the protocol (configuration, prompts, tools, code and data hashes).
-\textbf{Nov.\ 21--27:} Experiment A on evaluation seeds 1--5 and Experiment B; compute-matched AdamW.
-\textbf{Nov.\ 28--Dec.\ 3:} analysis and the persistence ($G(u)$) study. \textbf{Dec.\ 4:} poster. \textbf{Dec.\ 10:} report and code.
+\textbf{Nov.\ 21.} Build the GPT editor and its container, run one live round, extend the learning-rate pilot and test
+all-matrix jumps at the chosen rate. Then freeze the protocol, including configuration, prompts, tools, code and data
+hashes. \textbf{Nov.\ 21--27.} Experiment A on evaluation seeds 1 to 5, Experiment B and compute-matched AdamW.
+\textbf{Nov.\ 28 to Dec.\ 3.} Analysis and the persistence study. \textbf{Dec.\ 4.} Poster. \textbf{Dec.\ 10.} Final
+report and code.
 
-\textbf{Risks.} (1) Pilot effects come from 3 seeds; the frozen evaluation uses 5 untouched seeds.
-(2) The LLM editor may simply rediscover the jump heuristic; the jump baseline makes this measurable.
-(3) Subscription usage limits may slow LLM rounds; runs resume from a checkpoint before each round.
-(4) The main hypothesis (1\% perplexity gain) remains ambitious; the persistence results are informative regardless.
+\textbf{Risks.} The pilot effects come from 3 seeds, while the frozen evaluation uses 5 untouched seeds. The LLM editor
+may simply rediscover the jump heuristic, which the jump baseline will reveal. Subscription limits may slow LLM rounds,
+but runs resume from a checkpoint saved before each round. Finally, the 1\% perplexity target of the main hypothesis
+remains ambitious, although the persistence results are informative either way.
 
 \begin{thebibliography}{99}\small
 \bibitem{knyazev2025nino} B.~Knyazev et al. Accelerating training with neuron interaction and nowcasting networks. \emph{ICLR}, 2025.

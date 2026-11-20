@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 TAWSP=".venv/bin/tawsp"
-CFG="configs/wt2_main.json"
+CFG="${CFG:-configs/pilot_v1.json}"   # pinned midway settings; the main study uses configs/wt2_main.json
 STAGES="${STAGES:-lr rho preview shared report html}"
 PREVIEW_SEEDS="${PREVIEW_SEEDS:-201,202}"
 SHARED_SEEDS="${SHARED_SEEDS:-201}"
