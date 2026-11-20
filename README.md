@@ -31,6 +31,21 @@ src/tawsp/
   generation.py    secondary diagnostics: fixed-prompt generations, repetition rates
 ```
 
+## For the team: where things stand (Nov 20)
+
+| What | Where |
+|---|---|
+| Midway report (PDF + LaTeX) | `report/midway/midway_report.pdf`, `.tex`; architecture figures in `figs_arch.tex` |
+| Figure data (regenerate after new runs) | `uv run python scripts/midway_figures.py` writes `report/midway/figdata.tex`; then `latexmk -pdf` in `report/midway/` |
+| Interactive review page | `report/tawsp_review.html` (open in a browser; rebuild with `uv run python scripts/build_review.py`) |
+| Persistence ("twin test") experiments | `scripts/jump_test.sh`, `scripts/jump_checks.sh`; results in `runs/wt2_main/pilot/jump_*.json` (local, not in git) |
+| Editor backends | `src/tawsp/editor/`: `claude.py` (API), `claude_code.py` (headless CLI); GPT via Codex CLI in Docker is next |
+
+Key pilot findings: gradient edits are erased within ~50 updates (half-life ~13–20); full-rank "jump along the
+training trajectory" edits (`--families trajectory`, `edit.max_rank=64`) keep 16–45% of their gain after 250
+updates, more at lr 1.6e-3, and ~8x more when all 18 matrices are edited. The intro above describes the original
+proposal (Claude, low-rank patches); the agreed changes are listed in the midway report, Section 4.
+
 ## Install
 
 ```bash
