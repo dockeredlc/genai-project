@@ -44,7 +44,7 @@ src/tawsp/
 Key pilot findings: gradient edits are erased within ~50 updates (half-life ~13–20); full-rank "jump along the
 training trajectory" edits (`--families trajectory`, `edit.max_rank=64`) keep 16–45% of their gain after 250
 updates, more at lr 1.6e-3, and ~8x more when all 18 matrices are edited. The intro above describes the original
-proposal (Claude, low-rank patches); the agreed changes are listed in the midway report, Section 4.
+proposal (Claude, low-rank patches); the agreed changes are listed in the midway report, section "Protocol changes".
 
 ## Install
 
