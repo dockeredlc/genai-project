@@ -21,6 +21,17 @@ from urllib.parse import parse_qs, urlparse
 from ..editor.live import FILENAME as LIVE, summarize_event
 
 HERE = Path(__file__).resolve().parent
+SERVER_STARTED = time.time()
+
+
+def _ui_version() -> dict[str, Any]:
+    """The page's version (it is re-read from disk on every load) and whether this server runs older Python code."""
+    import hashlib
+
+    page = HERE / "index.html"
+    code = [*HERE.glob("*.py"), HERE.parent / "editor" / "live.py", HERE.parent / "config.py"]
+    stale = any(f.exists() and f.stat().st_mtime > SERVER_STARTED + 1 for f in code)
+    return {"ui_version": hashlib.sha1(page.read_bytes()).hexdigest()[:12] if page.exists() else None, "server_stale": stale}
 BACKENDS = {
     "codex": {"label": "GPT", "via": "Codex CLI · ChatGPT plan", "family": "gpt",
               "models": ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol",
@@ -364,7 +375,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
             elif u.path == "/api/state":
                 self._json({"editor": self.state.editor(), "rounds": self.state.round_dirs(), "usage": self.state.usage(),
-                            "now": time.time(), "plan_available": self.plan is not None})
+                            "now": time.time(), "plan_available": self.plan is not None, **_ui_version()})
+            elif u.path == "/api/config" and self.plan is not None:
+                self._json(self.plan.config_view())
             elif u.path == "/api/round":
                 self._json(self.state.round(q.get("id", [""])[0]))
             elif u.path == "/api/plan" and self.plan is not None:
@@ -421,6 +434,8 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("action") == "login":
                     threading.Timer(90, plan.docker_refresh).start()
                 return self._json({"ok": True})
+            if path == "/api/open-config":
+                return self._json({"opened_in": plan.open_config()})
             if path == "/api/docker-refresh":
                 plan.docker_refresh()
                 return self._json({"ok": True})

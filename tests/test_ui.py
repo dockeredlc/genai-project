@@ -256,3 +256,15 @@ def test_share_export_and_import(tmp_path: Path) -> None:
     (shared / "wt2_main" / "tawsp" / "seed_1" / "summary.json").write_text('{"updated": true}')  # the team shares an update
     assert import_(theirs, shared) == ["wt2_main/tawsp/seed_1/summary.json"]
     assert json.loads((theirs / "wt2_main" / "tawsp" / "seed_1" / "summary.json").read_text()) == {"updated": True}
+
+
+def test_config_view_reports_fingerprint_and_freeze_match(tmp_path: Path) -> None:
+    plan = _plan_repo(tmp_path)
+    v = plan.config_view()
+    assert v["error"] is None and v["hash"] and v["frozen"] is False and v["matches"] is None
+    assert v["effective"]["optim"]["lr"] == 1.6e-3 and v["effective"]["editor"]["movement_example"] == "continue"
+    (tmp_path / "protocol").mkdir()
+    (tmp_path / "protocol" / "frozen_protocol.json").write_text(json.dumps({"config_hash": v["hash"]}))
+    assert plan.config_view()["matches"] is True
+    plan.config_path.write_text(plan.config_path.read_text().replace("1.6e-3", "3.2e-3"))
+    assert plan.config_view()["matches"] is False  # changed after the freeze

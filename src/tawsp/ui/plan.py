@@ -831,6 +831,41 @@ class Plan:
                                      + (" " if v.get("env") else "") + " ".join(v["argv"])} for k, v in self.spec.items()},
                     "terminal": sys.platform == "darwin"}
 
+    def config_view(self) -> dict[str, Any]:
+        """The study recipe as it stands: effective values (with defaults), fingerprint, freeze match, git state."""
+        from ..config import Config
+
+        text = self.config_path.read_text()
+        try:
+            cfg = Config.load(str(self.config_path), [])
+            eff, chash, err = cfg.to_dict(), cfg.hash(), None
+        except Exception as e:  # noqa: BLE001 - show the problem instead of failing the page
+            eff, chash, err = {}, None, f"{type(e).__name__}: {e}"
+        prot = _rj(self.protocol_path) if self.protocol_path.exists() else None
+        porcelain = self._git("status", "--porcelain", "--", os.path.relpath(self.config_path, self.root))
+        raw = _rj(self.config_path) or {}
+        return {"path": os.path.relpath(self.config_path, self.root), "text": text, "effective": eff, "hash": chash, "error": err,
+                "note": raw.get("_note"), "editor_note": raw.get("_editor_note"), "frozen": prot is not None,
+                "frozen_hash": (prot or {}).get("config_hash"), "matches": None if prot is None or chash is None else prot.get("config_hash") == chash,
+                "frozen_at": (prot or {}).get("frozen_at_utc"), "uncommitted": bool((porcelain or "").strip()),
+                "decisions": self.progress().get("decisions")}
+
+    def open_config(self) -> str:
+        """Open the config file in VS Code (or the default text editor) on macOS."""
+        import shutil as _sh
+
+        if sys.platform != "darwin":
+            raise RuntimeError(f"open {self.config_path} in your editor")
+        path = str(self.config_path)
+        if _sh.which("code"):
+            subprocess.run(["code", path], check=False, timeout=20)
+            return "VS Code"
+        r = subprocess.run(["open", "-a", "Visual Studio Code", path], check=False, timeout=20, capture_output=True)
+        if r.returncode == 0:
+            return "VS Code"
+        subprocess.run(["open", "-t", path], check=False, timeout=20)
+        return "your text editor"
+
     def sync_info(self) -> dict[str, Any]:
         from .share import pending
 
