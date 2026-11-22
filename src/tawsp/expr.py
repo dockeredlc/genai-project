@@ -402,6 +402,7 @@ def evaluate_array(expr: str, env: dict[str, Any], funcs: dict[str, Callable[...
 LANGUAGE_REFERENCE = """\
 Factor expressions use a tiny, safe numpy-like language (no imports, loops, or attribute access beyond .T and .shape).
 Variables for the target matrix: W (out x in), U, S, Vt (thin SVD: W = U @ diag(S) @ Vt),
+M = W - W_prev (its movement since the previous round) with thin SVD MU, MS, MVt (M = MU @ diag(MS) @ MVt),
 d_model, d_mlp, n_head, head_dim. Functions: zeros(m,n), ones(m,n), eye(n), basis(n,i),
 outer(u,v), normalize(x), col(x), row(x), stack_cols(v1,v2), stack_rows(v1,v2), concat(...,axis=),
 reshape(x,m,n), transpose(x), dot(a,b), norm(x), sqrt, abs, sign, exp, log, tanh, clip(x,lo,hi),

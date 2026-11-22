@@ -30,6 +30,8 @@ from .proposers import Proposer, RoundContext
 from .trainer import Trainer, states_equal
 from .utils import write_json
 
+KEPT_WEIGHTS_KEY = "_kept_weights_at_t"
+
 
 def _bucket_copy(ledger: Ledger, cat: str) -> Bucket:
     b = ledger.buckets[cat]
@@ -75,7 +77,12 @@ def run_round(
     history: list[dict[str, Any]],
     archive_dir: Path | None = None,
     tag: str = "",
+    anchor_step: int | None = None,
+    anchor_weights: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Returns the round record (also archived as ``round.json``). The returned dict additionally
+    holds ``KEPT_WEIGHTS_KEY``: the run's editable weights at step t as kept (theta_t plus the
+    winning edit), in memory only. It is the next round's movement anchor."""
     ledger = trainer.ledger
     ecfg = cfg.edit
     t = trainer.step
@@ -86,7 +93,8 @@ def run_round(
     if archive_dir is not None:
         archive_dir.mkdir(parents=True, exist_ok=True)
 
-    ctx = RoundContext(trainer, cfg, t, round_index, rounds_total, horizon, list(history), archive_dir, tag)
+    ctx = RoundContext(trainer, cfg, t, round_index, rounds_total, horizon, list(history), archive_dir, tag,
+                       anchor_step=anchor_step, anchor_weights=anchor_weights)
     proposal = proposer.propose(ctx)
     if not states_equal(s_t, trainer.snapshot()):
         raise RuntimeError(f"proposer '{proposer.name}' modified the trainer state")
@@ -217,6 +225,10 @@ def run_round(
     }
     if archive_dir is not None:
         write_json(archive_dir / "round.json", record)
+    kept = {n: w.copy() for n, w in weights_t.items()}
+    for e in winner.edits:
+        kept[e.matrix] = kept[e.matrix] + e.delta()
+    record[KEPT_WEIGHTS_KEY] = kept  # in memory only (not archived): next round's movement anchor
     return record
 
 

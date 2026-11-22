@@ -1,7 +1,10 @@
 """The editor's restricted, budgeted view of the student (proposal Sec. 4).
 
-The editor sees only (i) training examples, (ii) training diagnostics and (iii)
-budgeted reads of the *editable* matrices. It acts by submitting low-rank patches.
+The editor sees only (i) training examples, (ii) training diagnostics, (iii)
+budgeted reads of the *editable* matrices and (iv) how each editable matrix moved
+since the previous round (``get_movement``; the run's kept weights then, or the
+initialization before the first round). It acts by submitting patches within the
+rank, matrix-count and norm limits of ``edit``.
 Budgets are enforced here, so they hold for any editor backend:
 
 * ``inspection_budget`` (20) - every tool call except ``submit_candidate`` /
@@ -63,8 +66,8 @@ PATCH_EDITS_SCHEMA: dict[str, Any] = {
     "type": "array",
     "minItems": 1,
     "description": (
-        "One entry per edited matrix (at most 2, distinct). Each entry gives factor expressions "
-        "B (out x r) and A (r x in), r <= 2, so that dW = B @ A."
+        "One entry per edited matrix (at most {max_matrices}, distinct). Each entry gives factor expressions "
+        "B (out x r) and A (r x in), r <= {max_rank}, so that dW = B @ A."
     ),
     "items": {
         "type": "object",
@@ -152,6 +155,22 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "get_movement",
+        "description": (
+            "How the editable matrices moved since the previous round (since initialization before the first "
+            "round): M = W_now - W_prev, where W_prev is the run's weights as kept at that round. Without "
+            "'matrix': one row per matrix with ||M||_F, ||M||_F / ||W||_F, the cosine between M and W, the "
+            "stable rank of M, its top singular values and the energy share of its top 1/4/16 directions. With "
+            "'matrix': the full singular-value spectrum of M and how its top directions align with W's. The "
+            "same M and its thin SVD (MU, MS, MVt) are available as variables in factor expressions."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"matrix": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "read_training_examples",
         "description": "Decode a few training sequences from the probe batches (text only, truncated).",
         "input_schema": {
@@ -225,17 +244,28 @@ INSPECTION_TOOLS = {
     "matrix_stats",
     "read_matrix",
     "get_singular_vectors",
+    "get_movement",
     "read_training_examples",
     "activation_stats",
     "probe_patch",
 }
 
 
-def tool_specs(max_read: int) -> list[dict[str, Any]]:
-    specs = copy.deepcopy(TOOL_SPECS)
-    for s in specs:
-        s["description"] = s["description"].replace("{max_el}", str(max_read))
-    return specs
+def tool_specs(max_read: int, max_matrices: int = 2, max_rank: int = 2) -> list[dict[str, Any]]:
+    """The tool specs with this config's limits filled in (``TOOL_SPECS`` holds the templates)."""
+    subs = {"{max_el}": str(max_read), "{max_matrices}": str(max_matrices), "{max_rank}": str(max_rank)}
+
+    def fill(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {k: fill(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [fill(v) for v in obj]
+        if isinstance(obj, str):
+            for k, v in subs.items():
+                obj = obj.replace(k, v)
+        return obj
+
+    return fill(copy.deepcopy(TOOL_SPECS))
 
 
 # ------------------------------------------------------------------- arg validation
@@ -310,6 +340,8 @@ class RoundInfo:
 
 
 class EditorWorkspace:
+    live: Any = None  # optional LiveLog (editor UI side channel); set by the proposer
+
     def __init__(self, ctx: "RoundContext", source: str = "llm"):
         tr = ctx.trainer
         self.cfg = ctx.cfg
@@ -350,7 +382,13 @@ class EditorWorkspace:
         self.finished = False
         self.finish_note: str | None = None
         self.diag = self._collect_diagnostics(tr)
-        self.specs = tool_specs(self.ecfg.read_max_elements)
+        # movement since the previous round: plain arrays only (no handle on the run)
+        self.anchor_step = ctx.anchor_step
+        self.movement: dict[str, np.ndarray] | None = None
+        if ctx.anchor_weights is not None:
+            self.movement = {n: W - np.asarray(ctx.anchor_weights[n], dtype=np.float64) for n, W in self.weights.items()}
+        self._msvd: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self.specs = tool_specs(self.ecfg.read_max_elements, self.ecfg.max_matrices, self.ecfg.max_rank)
         self._spec_by_name = {s["name"]: s for s in self.specs}
         self._impl: dict[str, Callable[..., dict[str, Any]]] = {
             "list_matrices": self.list_matrices,
@@ -358,6 +396,7 @@ class EditorWorkspace:
             "matrix_stats": self.matrix_stats,
             "read_matrix": self.read_matrix,
             "get_singular_vectors": self.get_singular_vectors,
+            "get_movement": self.get_movement,
             "read_training_examples": self.read_training_examples,
             "activation_stats": self.activation_stats,
             "probe_patch": self.probe_patch,
@@ -413,6 +452,8 @@ class EditorWorkspace:
                 "budget_after": self.budget_status(),
             }
         )
+        if self.live is not None:
+            self.live.emit("tool", **self.calls[-1])
         return result, is_error
 
     def calls_summary(self) -> dict[str, int]:
@@ -450,6 +491,12 @@ class EditorWorkspace:
         if name not in self._svd:
             self._svd[name] = np.linalg.svd(self.weights[name], full_matrices=False)
         return self._svd[name]
+
+    def movement_svd(self, name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        assert self.movement is not None
+        if name not in self._msvd:
+            self._msvd[name] = np.linalg.svd(self.movement[name], full_matrices=False)
+        return self._msvd[name]
 
     def _collect_diagnostics(self, tr: Any) -> dict[str, Any]:
         log = tr.train_log
@@ -513,6 +560,9 @@ class EditorWorkspace:
                 "n_head": cfgm.n_head,
                 "head_dim": cfgm.d_model // cfgm.n_head,
             }
+            if self.movement is not None:
+                MU, MS, MVt = self.movement_svd(name)
+                env.update({"M": self.movement[name], "MU": MU, "MS": MS, "MVt": MVt})
             funcs = {"mat": lambda other: self._check_matrix(str(other)).copy()}
             try:
                 B = evaluate_array(item["B"], env, funcs)
@@ -668,6 +718,63 @@ class EditorWorkspace:
             out["vectors"].append(item)
         return out
 
+    def _movement_since(self) -> tuple[str, int]:
+        a = self.anchor_step if self.anchor_step is not None else 0
+        return ("initialization" if a == 0 else f"the round at step {a}"), self.step - a
+
+    def get_movement(self, matrix: str | None = None) -> dict[str, Any]:
+        if self.movement is None:
+            raise ToolError("movement since the previous round is not available in this round")
+        since, elapsed = self._movement_since()
+        if matrix is None:
+            rows = []
+            for n, M in self.movement.items():
+                W = self.weights[n]
+                _, MS, _ = self.movement_svd(n)
+                e = MS**2
+                tot = max(float(e.sum()), 1e-300)
+                mf, wf = float(np.linalg.norm(M)), float(np.linalg.norm(W))
+                rows.append(
+                    {
+                        "name": n,
+                        "movement_frobenius": _sig(mf),
+                        "relative_to_W": _sig(mf / max(wf, 1e-30)),
+                        "relative_to_cap": _sig(mf / max(self.caps[n], 1e-30)),
+                        "cosine_with_W": _sig(float((M * W).sum()) / max(mf * wf, 1e-30), 3),
+                        "stable_rank": _sig(float(e.sum() / max(float(e[0]), 1e-300))),
+                        "top_singular_values": _sig_list(MS[:4]),
+                        "energy_share_top_1_4_16": [_sig(float(e[:k].sum() / tot), 3) for k in (1, 4, 16)],
+                    }
+                )
+            return {
+                "since": since,
+                "updates_elapsed": elapsed,
+                "matrices": rows,
+                "note": "M = W_now - W_prev. In factor expressions: M, and its thin SVD MU, MS, MVt (M = MU @ diag(MS) @ MVt).",
+            }
+        W = self._check_matrix(matrix)
+        M = self.movement[matrix]
+        MU, MS, MVt = self.movement_svd(matrix)
+        U, _, Vt = self.svd(matrix)
+        k = min(4, len(MS))
+        mf, wf = float(np.linalg.norm(M)), float(np.linalg.norm(W))
+        return {
+            "matrix": matrix,
+            "shape": list(M.shape),
+            "since": since,
+            "updates_elapsed": elapsed,
+            "movement_frobenius": _sig(mf),
+            "relative_to_W": _sig(mf / max(wf, 1e-30)),
+            "relative_to_cap": _sig(mf / max(self.caps[matrix], 1e-30)),
+            "cosine_with_W": _sig(float((M * W).sum()) / max(mf * wf, 1e-30), 3),
+            "singular_values": _sig_list(MS),
+            "alignment_with_W_top4": {
+                "left_abs_cos": _sig_list(np.abs(MU[:, :k].T @ U[:, :k]), 3),
+                "right_abs_cos": _sig_list(np.abs(MVt[:k] @ Vt[:k].T), 3),
+                "note": "entry [i][j] = |cos| between singular direction i of M and direction j of W (0 = largest)",
+            },
+        }
+
     def read_training_examples(self, count: int = 2) -> dict[str, Any]:
         count = int(count)
         limit = min(3, len(self.probe_idx[0]))
@@ -814,14 +921,23 @@ class EditorWorkspace:
 
     # ------------------------------------------------------------------ brief
     def overview_table(self) -> str:
-        lines = ["matrix        shape    ||W||_F   cap      sigma1   stable_rank  grad_norm(recent)"]
+        moved = self.movement is not None
+        lines = ["matrix        shape    ||W||_F   cap      sigma1   stable_rank  grad_norm(recent)"
+                 + ("  moved(||M||/||W||)" if moved else "")]
         for n, W in self.weights.items():
             _, S, _ = self.svd(n)
             g = self.diag["recent_grad_norm"].get(n, float("nan"))
-            lines.append(
+            line = (
                 f"{n:<13} {W.shape[0]}x{W.shape[1]:<5} {np.linalg.norm(W):<9.4g} {self.caps[n]:<8.3g} "
-                f"{S[0]:<8.4g} {float((S**2).sum() / S[0] ** 2):<12.4g} {g:.3g}"
+                f"{S[0]:<8.4g} {float((S**2).sum() / S[0] ** 2):<12.4g} {g:<17.3g}"
             )
+            if moved:
+                assert self.movement is not None
+                line += f"  {np.linalg.norm(self.movement[n]) / max(np.linalg.norm(W), 1e-30):.3g}"
+            lines.append(line.rstrip())
+        if moved:
+            since, elapsed = self._movement_since()
+            lines.append(f"(moved = change since {since}, {elapsed} updates ago; see get_movement)")
         return "\n".join(lines)
 
 

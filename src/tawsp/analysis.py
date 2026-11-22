@@ -60,6 +60,18 @@ def _final(runs: dict[int, Any], key: str) -> dict[int, float]:
 
 # ----------------------------------------------------------------------------- Experiment A
 
+# Paired comparisons reported in Experiment A (positive = first condition better). The key ones: does lookahead
+# help (TA-WSP vs immediate WSP; jump lookahead vs immediate), and does the LLM add anything beyond the jump rule.
+PAIRWISE = [
+    ("tawsp", "immediate_wsp"),
+    ("tawsp", "random_lookahead"),
+    ("tawsp", "gradient_lookahead"),
+    ("tawsp", "jump_lookahead"),
+    ("tawsp", "scripted_lookahead"),
+    ("immediate_wsp", "jump_immediate"),
+    ("jump_lookahead", "jump_immediate"),
+]
+
 
 def experiment_a(data: dict[str, Any], key: str = "audit_nll", baseline: str = "adamw") -> dict[str, Any]:
     runs = data["runs"]
@@ -93,11 +105,9 @@ def experiment_a(data: dict[str, Any], key: str = "audit_nll", baseline: str = "
             row["vs_baseline"] = st
         rows.append(row)
     pairwise = {}
-    if "tawsp" in runs:
-        tw = _final(runs["tawsp"], key)
-        for ctrl in ("immediate_wsp", "random_lookahead", "gradient_lookahead", "scripted_lookahead"):
-            if ctrl in runs:
-                pairwise[f"tawsp_vs_{ctrl}"] = paired(_final(runs[ctrl], key), tw)  # positive = TA-WSP better
+    for a, b in PAIRWISE:
+        if a in runs and b in runs:
+            pairwise[f"{a}_vs_{b}"] = paired(_final(runs[b], key), _final(runs[a], key))  # positive = a better than b
     matched = {c: paired(_final(runs[c], key), _final(runs["tawsp"], key)) for c in runs if c.startswith("adamw_matched") and "tawsp" in runs}
     return {"available": True, "metric": key, "baseline": baseline, "rows": rows, "pairwise": pairwise, "tawsp_vs_compute_matched": matched}
 

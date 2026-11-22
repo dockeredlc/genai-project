@@ -105,7 +105,9 @@ class EditConfig:
 
 @dataclass
 class EditorConfig:
-    backend: str = "claude"  # claude (API) | claude_code (headless Claude Code, subscription) | scripted | replay
+    # claude (API) | claude_code (headless Claude Code, subscription) | codex (OpenAI GPT via the Codex CLI in a
+    # Docker container, ChatGPT plan) | scripted | replay
+    backend: str = "claude"
     model: str = "claude-opus-5-5"
     effort: str = "high"
     max_tokens: int = 64000
@@ -124,6 +126,9 @@ class EditorConfig:
     eager_input_streaming: bool = False
     # Tell the editor which edit (if any) was kept in earlier rounds (no held-out scores either way).
     reveal_kept_edit: bool = True
+    # The prompt's example edit along the run's own movement (decision 3 before the freeze): "continue" shows an
+    # edit that continues the movement, "both" shows continuing and reversing it, "none" shows no movement example.
+    movement_example: str = "continue"
     # USD per million tokens (Claude Opus 5.5 first-party list prices, Nov 2026).
     price_input: float = 4.0
     price_output: float = 20.0
@@ -132,6 +137,21 @@ class EditorConfig:
     replay_dir: str | None = None  # for backend == "replay"
     claude_code_bin: str = "claude"  # for backend == "claude_code"
     claude_code_timeout_s: float = 2700.0  # per round
+    # backend == "codex": the image tag pins the Codex CLI version and is checked against the frozen protocol;
+    # built by `tawsp codex build` from docker/codex-editor/. The ChatGPT login lives only in the named Docker
+    # volume (`tawsp codex login`); its tokens are never read or copied by this code.
+    codex_image: str = "tawsp-codex-editor:0.171.0"
+    # Extra `codex exec` arguments (e.g. ["-c", "key=value"]) if the live check shows the CLI needs one;
+    # recorded in the frozen protocol and checked like the image.
+    codex_extra_args: list[str] = field(default_factory=list)
+    codex_volume: str = "tawsp-codex-home"
+    codex_timeout_s: float = 2700.0  # per round
+    docker_bin: str = "docker"
+    # Where the training process listens for the container's tool calls, and the name the container uses to
+    # reach it. Docker Desktop (macOS/Windows) forwards host.docker.internal to the host's loopback; on Linux
+    # set codex_bridge_bind to the docker0 address (e.g. 172.17.0.1).
+    codex_bridge_bind: str = "127.0.0.1"
+    codex_bridge_host: str = "host.docker.internal"
 
 
 @dataclass
@@ -168,7 +188,11 @@ class Config:
         return asdict(self)
 
     # Operational knobs that cannot change any result are not part of the recipe fingerprint.
+    # editor.codex_image / codex_extra_args are excluded only so that adding the fields kept every existing
+    # run's hash; the frozen protocol records both and run_policy refuses other values (experiments._check_protocol).
     NON_RECIPE = (
+        "editor.codex_image",
+        "editor.codex_extra_args",
         "study.out_dir",
         "train.device",
         "editor.request_timeout_s",
@@ -181,10 +205,17 @@ class Config:
         "editor.price_cache_read",
         "editor.claude_code_bin",
         "editor.claude_code_timeout_s",
+        "editor.codex_volume",
+        "editor.codex_timeout_s",
+        "editor.docker_bin",
+        "editor.codex_bridge_bind",
+        "editor.codex_bridge_host",
     )
 
     def hash(self, exclude: tuple[str, ...] = NON_RECIPE) -> str:
         d = self.to_dict()
+        if d.get("editor", {}).get("movement_example") == "continue":  # the default: earlier recipes are unchanged
+            d["editor"].pop("movement_example")
         for dotted in exclude:
             parts = dotted.split(".")
             cur = d
@@ -264,6 +295,18 @@ CONDITIONS: dict[str, dict[str, Any]] = {
         "horizon": "lookahead",
         "desc": "Training-gradient patches projected to the allowed matrices/rank, same gate.",
     },
+    # Jump baseline (midway report): continue the run's own movement since the previous round,
+    # dW proportional to W_t - W_prev, at the magnitude presets; no LLM.
+    "jump_lookahead": {
+        "proposer": "jump",
+        "horizon": "lookahead",
+        "desc": "Jump along the run's movement since the previous round, selected at h = 50.",
+    },
+    "jump_immediate": {
+        "proposer": "jump",
+        "horizon": 0,
+        "desc": "Jump along the run's movement since the previous round, selected at h = 0.",
+    },
     # Not part of the study: deterministic, non-LLM stand-in that drives the exact same
     # tool interface. Used to validate the full LLM pipeline without API calls.
     "scripted_lookahead": {
@@ -278,7 +321,17 @@ CONDITIONS: dict[str, dict[str, Any]] = {
     },
 }
 
-CORE_CONDITIONS = ["adamw", "immediate_wsp", "tawsp", "random_lookahead", "gradient_lookahead"]
+CORE_CONDITIONS = [
+    "adamw",
+    "immediate_wsp",
+    "tawsp",
+    "random_lookahead",
+    "gradient_lookahead",
+    "jump_lookahead",
+    "jump_immediate",
+]
+# Experiment A without an LLM (preview seeds, timing, pipeline checks)
+NON_LLM_CONDITIONS = [c for c in CORE_CONDITIONS if CONDITIONS[c]["proposer"] != "llm"]
 
 
 def condition_horizon(cfg: Config, condition: str) -> int | None:

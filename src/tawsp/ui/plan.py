@@ -1,0 +1,640 @@
+"""The post-midway plan in the editor UI (`tawsp ui`).
+
+Everything here is read from files on disk, so any teammate's clone shows the same plan:
+  * step status (done / running / ready / blocked) from the run folders, the frozen protocol and git;
+  * the data behind each step's charts (learning-rate pilot, replication curves, preview and core reports);
+  * the pre-freeze decisions and manual check-offs, kept in plan/progress.json (tracked in git);
+  * a small runner for a fixed list of commands (the stages of scripts/prepare_freeze.sh and a few `tawsp`
+    commands). Nothing else can be started from the page. Jobs run in their own session, so a long stage keeps
+    running when the UI stops, and each job's output goes to runs/logs/ui_jobs/.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+EVAL_A = ["adamw", "adamw_matched_tawsp_seconds", "immediate_wsp", "tawsp", "random_lookahead", "gradient_lookahead",
+          "jump_lookahead", "jump_immediate"]
+NON_LLM = ["adamw", "random_lookahead", "gradient_lookahead", "jump_lookahead", "jump_immediate"]
+GPT_CONDS = ["immediate_wsp", "tawsp"]
+MATCHED = "adamw_matched_tawsp_seconds"
+POOLS = ["llm", "gradient", "jump", "random"]
+PREVIEW_CONDS = ["adamw", "jump_lookahead", "jump_immediate", "gradient_lookahead", "random_lookahead"]
+PREVIEW_SEEDS = [201, 202]
+CODE_PATHS = ["src", "scripts", "configs", "tests", "docker", "pyproject.toml", "uv.lock"]
+LR_CURRENT, LR_CANDIDATE = 1.6e-3, 3.2e-3
+MOVEMENT_OPTIONS = ("continue", "both", "none")
+MANUAL_STEPS = ("analysis", "poster", "final")
+EXIT_MARK = "[ui] exit code "
+
+
+def _rj(p: Path) -> Any:
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _jsonl(p: Path) -> list[dict[str, Any]]:
+    out = []
+    try:
+        for line in p.read_text().splitlines():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass
+    except OSError:
+        pass
+    return out
+
+
+def _mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _newest(d: Path) -> float:
+    best = _mtime(d)
+    try:
+        for f in d.iterdir():
+            best = max(best, _mtime(f))
+    except OSError:
+        pass
+    return best
+
+
+def _finite(x: Any) -> bool:
+    return isinstance(x, (int, float)) and math.isfinite(x)
+
+
+# ---------------------------------------------------------------------------------------------------- jobs
+class Jobs:
+    """Starts whitelisted commands in their own session and tracks them across UI restarts."""
+
+    def __init__(self, root: Path, spec: dict[str, dict[str, Any]]):
+        self.root = root
+        self.spec = spec
+        self.dir = root / "runs" / "logs" / "ui_jobs"
+        self.index = self.dir / "jobs.json"
+        self.lock = threading.Lock()
+        self.procs: dict[str, subprocess.Popen] = {}
+        loaded = _rj(self.index)
+        self.jobs: list[dict[str, Any]] = loaded if isinstance(loaded, list) else []
+
+    def _save(self) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.index.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.jobs[-200:], indent=1))
+        tmp.replace(self.index)
+
+    @staticmethod
+    def _alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    def _exit_from_log(self, job: dict[str, Any]) -> int | None:
+        try:
+            with open(job["log"], "rb") as f:
+                f.seek(max(0, os.path.getsize(job["log"]) - 4096))
+                tail = f.read().decode(errors="replace")
+        except OSError:
+            return None
+        m = re.findall(re.escape(EXIT_MARK) + r"(-?\d+)", tail)
+        return int(m[-1]) if m else None
+
+    def refresh(self) -> None:
+        changed = False
+        for job in self.jobs:
+            if job["status"] != "running":
+                continue
+            proc = self.procs.get(job["id"])
+            rc = proc.poll() if proc is not None else (None if self._alive(job["pid"]) else self._exit_from_log(job))
+            if proc is None and rc is None and not self._alive(job["pid"]):
+                job.update(status="ended", ended=time.time())  # finished while the UI was down, no exit code
+                changed = True
+            elif rc is not None:
+                job.update(status="done" if rc == 0 else ("cancelled" if job.get("cancel_requested") else "failed"),
+                           returncode=rc, ended=time.time())
+                self.procs.pop(job["id"], None)
+                changed = True
+        if changed:
+            self._save()
+
+    def running(self) -> list[dict[str, Any]]:
+        return [j for j in self.jobs if j["status"] == "running"]
+
+    def start(self, key: str, extra_env: dict[str, str] | None = None) -> dict[str, Any]:
+        if key not in self.spec:
+            raise ValueError(f"unknown step command {key!r}")
+        with self.lock:
+            self.refresh()
+            busy = self.running()
+            if busy:
+                raise RuntimeError(f"“{busy[0]['title']}” is still running. Wait for it, or stop it first: "
+                                   "the steps share the laptop's GPU.")
+            sp = self.spec[key]
+            env_add = {**sp.get("env", {}), **(extra_env or {})}
+            argv = sp["argv"]
+            shown = " ".join(f"{k}={shlex.quote(v)}" for k, v in sp.get("env", {}).items())
+            shown = (shown + " " if shown else "") + " ".join(shlex.quote(a) for a in argv)
+            jid = time.strftime("%Y%m%d-%H%M%S") + "-" + key
+            self.dir.mkdir(parents=True, exist_ok=True)
+            log = self.dir / f"{jid}.log"
+            script = " ".join(shlex.quote(a) for a in argv) + f'; code=$?; echo; echo "{EXIT_MARK}$code"; exit $code'
+            env = {**os.environ, **env_add, "PYTHONUNBUFFERED": "1"}
+            with open(log, "wb") as f:
+                f.write(f"[ui] {sp['title']}\n[ui] $ {shown}\n[ui] started {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n".encode())
+                f.flush()
+                proc = subprocess.Popen(["bash", "-c", script], cwd=self.root, stdout=f, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+            job = {"id": jid, "key": key, "title": sp["title"], "command": shown, "pid": proc.pid, "status": "running",
+                   "started": time.time(), "ended": None, "returncode": None, "log": str(log)}
+            self.jobs.append(job)
+            self.procs[jid] = proc
+            self._save()
+            return job
+
+    def cancel(self, jid: str) -> dict[str, Any]:
+        with self.lock:
+            self.refresh()
+            job = next((j for j in self.jobs if j["id"] == jid), None)
+            if job is None:
+                raise ValueError("no such job")
+            if job["status"] != "running":
+                return job
+            job["cancel_requested"] = True
+            try:
+                os.killpg(job["pid"], signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc = self.procs.get(jid)
+            if proc is not None:
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(job["pid"], signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+            job.update(status="cancelled", ended=time.time())
+            self.procs.pop(jid, None)
+            self._save()
+            return job
+
+    def get(self, jid: str, tail_bytes: int = 96_000) -> dict[str, Any]:
+        self.refresh()
+        job = next((j for j in self.jobs if j["id"] == jid), None)
+        if job is None:
+            raise ValueError("no such job")
+        text = ""
+        try:
+            size = os.path.getsize(job["log"])
+            with open(job["log"], "rb") as f:
+                f.seek(max(0, size - tail_bytes))
+                text = f.read().decode(errors="replace")
+            if size > tail_bytes:
+                text = "[ui] … earlier output is in " + job["log"] + "\n" + text.split("\n", 1)[-1]
+        except OSError:
+            pass
+        text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+        text = "\n".join(line.rsplit("\r", 1)[-1] for line in text.split("\n"))  # progress bars: keep the last state
+        return {"job": job, "log": text}
+
+
+# ---------------------------------------------------------------------------------------------------- plan
+class Plan:
+    def __init__(self, root: Path, runs: Path, config_path: Path, protocol_path: Path,
+                 spec: dict[str, dict[str, Any]] | None = None, docker_checks: bool = True):
+        self.root = root.resolve()
+        self.runs = runs.resolve()
+        self.config_path = config_path.resolve()
+        self.protocol_path = protocol_path if protocol_path.is_absolute() else (self.root / protocol_path)
+        self.progress_path = self.root / "plan" / "progress.json"
+        rel_cfg = os.path.relpath(self.config_path, self.root)
+        rel_prot = os.path.relpath(self.protocol_path, self.root)
+        self.spec = spec if spec is not None else self.default_spec(rel_cfg, rel_prot)
+        self.jobs = Jobs(self.root, self.spec)
+        self.lock = threading.Lock()
+        self._docker: dict[str, Any] = {"checked_at": None, "pending": docker_checks}
+        self._wake = threading.Event()
+        if docker_checks:
+            threading.Thread(target=self._docker_loop, daemon=True).start()
+
+    @staticmethod
+    def default_spec(cfg: str, prot: str) -> dict[str, dict[str, Any]]:
+        stage = lambda s: ["bash", "scripts/prepare_freeze.sh"]  # noqa: E731 - the stage is chosen by STAGES
+        env = lambda s: {"STAGES": s, "CFG": cfg}  # noqa: E731
+        tawsp = ".venv/bin/tawsp"
+        return {
+            "tests": {"title": "Test suite", "argv": stage("tests"), "env": env("tests")},
+            "lr": {"title": "Learning-rate check (3.2e-3)", "argv": stage("lr"), "env": env("lr")},
+            "image": {"title": "Build the GPT editor image", "argv": stage("image"), "env": env("image")},
+            "check": {"title": "First live GPT round", "argv": stage("check"), "env": env("check")},
+            "preview": {"title": "Preview without the LLM", "argv": stage("preview"), "env": env("preview")},
+            "replicate": {"title": "Replication, seeds 1 and 2", "argv": stage("replicate"), "env": env("replicate")},
+            "freeze": {"title": "Freeze the protocol", "argv": stage("freeze"), "env": env("freeze")},
+            "core": {"title": "Core experiments (steps 7–10)", "argv": stage("core"), "env": env("core")},
+            "report": {"title": "Rebuild the main report", "argv": [tawsp, "report", "--config", cfg]},
+            "preview_report": {"title": "Rebuild the preview report",
+                               "argv": [tawsp, "report", "--config", cfg, "--set", "study.name=wt2_preview_v2"]},
+            "test_eval": {"title": "Test-set evaluation (once)",
+                          "argv": [tawsp, "test-eval", "--config", cfg, "--protocol", prot, "--confirm-frozen"]},
+        }
+
+    # ------------------------------------------------------------------------------------------ helpers
+    def cfg_json(self) -> dict[str, Any]:
+        return _rj(self.config_path) or {}
+
+    @property
+    def study(self) -> str:
+        return (self.cfg_json().get("study") or {}).get("name", "wt2_main")
+
+    def preview_study(self) -> str:
+        return "wt2_preview_v2"
+
+    def progress(self) -> dict[str, Any]:
+        p = _rj(self.progress_path)
+        return p if isinstance(p, dict) else {}
+
+    def _write_progress(self, p: dict[str, Any]) -> None:
+        self.progress_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.progress_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(p, indent=2) + "\n")
+        tmp.replace(self.progress_path)
+
+    def _git(self, *args: str) -> str | None:
+        try:
+            r = subprocess.run(["git", *args], cwd=self.root, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout if r.returncode == 0 else None
+
+    def who(self) -> str:
+        return (self._git("config", "user.name") or "").strip() or os.environ.get("USER", "someone")
+
+    # ------------------------------------------------------------------------------------------ docker
+    def _docker_loop(self) -> None:
+        while True:
+            self._docker = {**self._docker, "pending": True}
+            self._docker = {**self.docker_check(), "pending": False}
+            self._wake.wait(timeout=300)
+            self._wake.clear()
+
+    def docker_refresh(self) -> None:
+        self._docker = {**self._docker, "pending": True}
+        self._wake.set()
+
+    def docker_check(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"checked_at": time.time(), "docker": False, "image_state": None, "login": None,
+                               "login_text": None, "error": None}
+        try:
+            from ..config import Config
+            from ..editor import codex as cx
+
+            cfg = Config.load(str(self.config_path), [])
+            out["image"] = cfg.editor.codex_image
+            r = subprocess.run([cfg.editor.docker_bin, "version", "--format", "{{.Server.Version}}"],
+                               capture_output=True, text=True, timeout=20)
+            out["docker"] = r.returncode == 0
+            if not out["docker"]:
+                out["error"] = "Docker is not running. Start Docker Desktop, then check again."
+                return out
+            labels = cx.image_labels(cfg)
+            if labels is None:
+                out["image_state"] = "missing"
+                return out
+            out["image_state"] = "ok" if labels.get("tawsp.build_sha256") == cx.build_sha256() else "stale"
+            if out["image_state"] == "ok":
+                ok, text = cx.login_status(cfg)
+                out["login"], out["login_text"] = bool(ok), text
+        except FileNotFoundError:
+            out["error"] = "Docker is not installed or not on PATH."
+        except Exception as e:  # noqa: BLE001 - a status check must never break the page
+            out["error"] = f"{type(e).__name__}: {e}"[:300]
+        return out
+
+    # ------------------------------------------------------------------------------------------ data per step
+    def git_info(self) -> dict[str, Any]:
+        head = (self._git("log", "-1", "--format=%h%x1f%s%x1f%an%x1f%cr") or "").strip().split("\x1f")
+        porcelain = self._git("status", "--porcelain", "--", *CODE_PATHS)
+        branch = (self._git("status", "-sb") or "").splitlines()[:1]
+        files = [line[3:] for line in (porcelain or "").splitlines() if line.strip()]
+        return {"available": porcelain is not None, "head": dict(zip(("hash", "subject", "author", "when"), head)) if len(head) == 4 else None,
+                "uncommitted": files[:40], "n_uncommitted": len(files), "branch": branch[0][3:] if branch else None}
+
+    def lr_data(self) -> dict[str, Any]:
+        pilot = self.runs / self.study / "pilot"
+        rows: dict[tuple[float, int], dict[str, Any]] = {}
+        for p in sorted(pilot.glob("lr_report*.json")):
+            for r in (_rj(p) or {}).get("rows", []):
+                try:
+                    rows[(float(r["lr"]), int(r["seed"]))] = r
+                except (KeyError, TypeError, ValueError):
+                    pass
+        table = []
+        for lr in sorted({k[0] for k in rows}):
+            per = [{"seed": s, "sel_ppl": math.exp(r["sel_nll"]) if _finite(r.get("sel_nll")) else None}
+                   for (l, s), r in sorted(rows.items()) if l == lr]
+            vals = [rows[(lr, p["seed"])]["sel_nll"] for p in per if p["sel_ppl"] is not None]
+            table.append({"lr": lr, "seeds": per, "mean_sel_ppl": math.exp(sum(vals) / len(vals)) if vals and len(vals) == len(per) else None,
+                          "n": len(per), "diverged": len(per) - len(vals)})
+        curves = []
+        for d in sorted(self.runs.glob(f"{self.study}__pilot_lr*")):
+            try:
+                lr = float(d.name.split("__pilot_lr", 1)[1])
+            except ValueError:
+                continue
+            by_step: dict[int, list[float]] = {}
+            for m in d.glob("adamw/seed_*/metrics.jsonl"):
+                for rec in _jsonl(m):
+                    if _finite(rec.get("sel_nll")) and rec.get("step") is not None:
+                        by_step.setdefault(int(rec["step"]), []).append(rec["sel_nll"])
+            pts = [[s, math.exp(sum(v) / len(v))] for s, v in sorted(by_step.items()) if s > 0]
+            if pts:
+                curves.append({"lr": lr, "points": pts})
+        curves.sort(key=lambda c: c["lr"])
+        tested = any(abs(r["lr"] - LR_CANDIDATE) < 1e-12 for r in table)
+        running = any(abs(c["lr"] - LR_CANDIDATE) < 1e-12 for c in curves) and not tested
+        return {"table": table, "curves": curves, "decision": _rj(pilot / "lr_decision.json"), "tested": tested,
+                "running_dirs": running, "current": (self.cfg_json().get("optim") or {}).get("lr"),
+                "candidate": LR_CANDIDATE, "baseline": LR_CURRENT}
+
+    def check_data(self) -> dict[str, Any]:
+        base = self.runs / self.preview_study() / "editor_check"
+        dirs = sorted((d for d in base.glob("seed_*/step_*") if d.is_dir()), key=_newest)
+        if not dirs:
+            return {"found": False}
+        d = dirs[-1]
+        s = _rj(d / "summary.json") or {}
+        rid = os.path.relpath(d, self.runs)
+        rnd = s.get("round") or {}
+        cost = s.get("proposal_cost") or {}
+        return {"found": True, "finished": bool(s), "round_id": rid, "backend": s.get("backend"), "model": s.get("model"),
+                "effort": s.get("effort"), "stop": s.get("editor_stop"), "accepted": s.get("accepted_edit"),
+                "wall_seconds": s.get("wall_seconds"), "input_tokens": cost.get("input_tokens"), "output_tokens": cost.get("output_tokens"),
+                "calls": s.get("workspace_calls"), "candidates": rnd.get("n_candidates"), "n_checks": len(dirs)}
+
+    def grid(self, study: str, conds: list[str], seeds: list[int]) -> dict[str, Any]:
+        root = self.runs / study
+        fails = {(f.get("condition"), f.get("seed")) for f in _jsonl(root / "failures.jsonl")}
+        now, cells = time.time(), {}
+        for c in conds:
+            for s in seeds:
+                d = root / c / f"seed_{s}"
+                if (d / "summary.json").exists():
+                    st = "done"
+                elif d.exists():
+                    st = "running" if now - _newest(d) < 900 or now - _newest(d / "rounds") < 900 else "partial"
+                else:
+                    st = "failed" if (c, s) in fails else "todo"
+                if st != "done" and (c, s) in fails and st != "running":
+                    st = "failed"
+                n_rounds = len(list((d / "rounds").glob("step_*/round.json"))) if (d / "rounds").exists() else 0
+                cells[f"{c}|{s}"] = {"status": st, "rounds": n_rounds}
+        return cells
+
+    def pools(self, study: str, seeds: list[int]) -> dict[str, Any]:
+        root = self.runs / study / "shared"
+        cells = {}
+        for p in POOLS:
+            for s in seeds:
+                d = root / p / f"seed_{s}"
+                st = "done" if (d / "summary.json").exists() else ("running" if d.exists() and time.time() - _newest(d) < 900
+                                                                     else "partial" if d.exists() else "todo")
+                cells[f"{p}|{s}"] = {"status": st}
+        return cells
+
+    def report(self, study: str) -> dict[str, Any] | None:
+        path = self.runs / study / "report.json"
+        rep = _rj(path)
+        if not isinstance(rep, dict):
+            return None
+        keep = ("mean", "ci95", "diffs", "seeds", "n", "p_signflip", "n_positive", "sd", "rel_ppl_improvement_mean")
+        a = rep.get("experiment_a") or {}
+        rows = []
+        for r in a.get("rows", []):
+            vs = r.get("vs_baseline")
+            rows.append({"condition": r.get("condition"), "n": r.get("n"), "mean": r.get("mean"), "ppl": r.get("ppl_of_mean_nll"),
+                         "acceptance": r.get("acceptance"), "vs": {k: vs.get(k) for k in keep} if vs else None})
+        pick = lambda d: {k: d.get(k) for k in keep} if isinstance(d, dict) else None  # noqa: E731
+        traj = {}
+        for c, t in (rep.get("trajectories") or {}).items():
+            g = t.get("G_vs_adamw")
+            if g and g.get("steps"):
+                traj[c] = {"steps": g["steps"], "mean": g["mean"]}
+        expb = {}
+        for pool, v in (rep.get("experiment_b") or {}).items():
+            gp = v.get("G_pool_patches") or {}
+            expb[pool] = {"u": v.get("u"), "G": {str(u): (gp.get(str(u)) or {}) for u in (v.get("u") or [])},
+                          "agreement": v.get("selector_agreement_rate"), "H2": pick(v.get("H2_immediate_minus_lookahead")),
+                          "twin": pick(v.get("patch_minus_svd_twin_G_final")), "look_acc": v.get("lookahead_accepts_rate"),
+                          "imm_acc": v.get("immediate_accepts_rate"), "seeds": v.get("seeds")}
+        rounds = {c: {"acceptance_by_step": v.get("acceptance_by_step"), "disagreement": v.get("lookahead_vs_immediate_disagreement_rate"),
+                      "rounds": v.get("rounds")} for c, v in (rep.get("rounds") or {}).items()}
+        return {"mtime": _mtime(path), "metric": a.get("metric"), "rows": rows,
+                "pairwise": {k: pick(v) for k, v in (a.get("pairwise") or {}).items()},
+                "matched": {k: pick(v) for k, v in (a.get("tawsp_vs_compute_matched") or {}).items()},
+                "trajectories": traj, "experiment_b": expb, "rounds": rounds, "notes": rep.get("notes")}
+
+    def replication_data(self) -> dict[str, Any]:
+        base = self.runs / "nino_replication"
+        seeds = []
+        for d in sorted(base.glob("seed_*"), key=lambda p: int(p.name.split("_")[1]) if p.name.split("_")[1].isdigit() else 0):
+            s = _rj(d / "summary.json")
+            curve = (s or {}).get("curve") or _jsonl(d / "curve.jsonl")
+            pts = [[c.get("nino_label_step") or (c.get("completed_steps", 0) + 1), c.get("val_ppl")] for c in curve if _finite(c.get("val_ppl"))]
+            seeds.append({"seed": int(d.name.split("_")[1]), "done": s is not None, "points": pts,
+                          "reached": (s or {}).get("reached_target_nino_label"), "best": (s or {}).get("best_val_ppl"),
+                          "running": s is None and time.time() - _newest(d) < 1800})
+        return {"seeds": seeds, "target": 147.0, "nino_steps": 13500}
+
+    def freeze_data(self) -> dict[str, Any] | None:
+        p = _rj(self.protocol_path)
+        if not isinstance(p, dict):
+            return None
+        ed = p.get("editor") or {}
+        return {"frozen_at": p.get("frozen_at_utc"), "protocol_hash": p.get("protocol_hash"), "config_hash": p.get("config_hash"),
+                "prompt_version": p.get("prompt_version"), "notes": p.get("notes"),
+                "editor": {k: ed.get(k) for k in ("backend", "model", "effort", "image", "image_id", "codex_version") if k in ed},
+                "lr": ((p.get("config") or {}).get("optim") or {}).get("lr"),
+                "movement_example": ((p.get("config") or {}).get("editor") or {}).get("movement_example", "continue")}
+
+    def test_data(self) -> dict[str, Any] | None:
+        t = _rj(self.runs / self.study / "test_results.json")
+        if not isinstance(t, dict):
+            return None
+        by: dict[str, list[float]] = {}
+        for r in t.get("runs", []):
+            if _finite(r.get("test_ppl")):
+                by.setdefault(r["condition"], []).append(r["test_ppl"])
+        return {"evaluated_at": t.get("evaluated_at_utc"),
+                "rows": [{"condition": c, "n": len(v), "mean_ppl": sum(v) / len(v), "values": v} for c, v in by.items()]}
+
+    # ------------------------------------------------------------------------------------------ decisions
+    def save_decisions(self, body: dict[str, Any]) -> dict[str, Any]:
+        if self.protocol_path.exists():
+            raise PermissionError("the protocol is frozen; decisions can no longer change")
+        lr = body.get("lr")
+        mov = body.get("movement_example")
+        if lr not in ("1.6e-3", "3.2e-3"):
+            raise ValueError("learning rate must be 1.6e-3 or 3.2e-3")
+        if mov not in MOVEMENT_OPTIONS:
+            raise ValueError(f"movement example must be one of {MOVEMENT_OPTIONS}")
+        from .server import _patch_block
+
+        text = self.config_path.read_text()
+        text = _patch_block(text, "optim", {"lr": float(lr)})
+        text = _patch_block(text, "editor", {"movement_example": mov})
+        tmp = self.config_path.with_suffix(".json.tmp")
+        tmp.write_text(text)
+        tmp.replace(self.config_path)
+        ed = self.cfg_json().get("editor") or {}
+        who, at = self.who(), time.strftime("%Y-%m-%d %H:%M")
+        p = self.progress()
+        p["decisions"] = {"lr": lr, "movement_example": mov, "editor": {k: ed.get(k) for k in ("backend", "model", "effort")},
+                          "note": str(body.get("note") or "")[:2000], "by": who, "at": at}
+        p.setdefault("log", []).append({"at": at, "by": who, "what": f"decisions: lr {lr}, movement example {mov}, editor "
+                                        f"{ed.get('backend')} {ed.get('model')} ({ed.get('effort')})"})
+        self._write_progress(p)
+        return p
+
+    def set_manual(self, step: str, done: bool) -> dict[str, Any]:
+        if step not in MANUAL_STEPS:
+            raise ValueError("this step is checked automatically")
+        who, at = self.who(), time.strftime("%Y-%m-%d %H:%M")
+        p = self.progress()
+        p.setdefault("manual", {})[step] = {"done": bool(done), "by": who, "at": at}
+        p.setdefault("log", []).append({"at": at, "by": who, "what": f"{step} marked {'done' if done else 'not done'}"})
+        self._write_progress(p)
+        return p
+
+    def freeze_notes(self) -> str:
+        d = self.progress().get("decisions") or {}
+        if not d:
+            return "Frozen from the editor UI."
+        ed = d.get("editor") or {}
+        return (f"Decisions ({d.get('by')}, {d.get('at')}): lr {d.get('lr')}; editor {ed.get('backend')} {ed.get('model')} "
+                f"at {ed.get('effort')} effort; movement example '{d.get('movement_example')}'. {d.get('note') or ''}").strip()
+
+    # ------------------------------------------------------------------------------------------ everything
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            self.jobs.refresh()
+            cfg = self.cfg_json()
+            seeds = (cfg.get("study") or {}).get("eval_seeds") or [1, 2, 3, 4, 5]
+            frozen = self.protocol_path.exists()
+            prog = self.progress()
+            running = self.jobs.running()
+            run_key = running[0]["key"] if running else None
+            git = self.git_info()
+            lr = self.lr_data()
+            check = self.check_data()
+            docker = dict(self._docker)
+            prev_grid = self.grid(self.preview_study(), PREVIEW_CONDS, PREVIEW_SEEDS)
+            prev_pool = self.pools(self.preview_study(), [201]).get("jump|201", {"status": "todo"})
+            prev_rep = self.report(self.preview_study())
+            old_rep = None if prev_rep else self.report("wt2_preview")
+            repl = self.replication_data()
+            core = self.grid(self.study, EVAL_A, seeds)
+            pools = self.pools(self.study, seeds)
+            core_rep = self.report(self.study)
+            freeze = self.freeze_data()
+            test = self.test_data()
+
+            def count(cells: dict[str, Any], conds: list[str] | None = None) -> tuple[int, int]:
+                items = [v for k, v in cells.items() if conds is None or k.split("|")[0] in conds]
+                return sum(v["status"] == "done" for v in items), len(items)
+
+            st: dict[str, dict[str, Any]] = {}
+
+            def put(key: str, status: str, headline: str, **extra: Any) -> None:
+                st[key] = {"status": status, "headline": headline, **extra}
+
+            n_unc = git["n_uncommitted"]
+            put("commit", "done" if git["available"] and n_unc == 0 else "attention" if git["available"] else "todo",
+                "All code is committed" if n_unc == 0 else f"{n_unc} code file{'s' if n_unc != 1 else ''} not committed yet")
+            put("lr", "running" if run_key == "lr" else "done" if lr["tested"] else "ready",
+                "3.2e-3 tested: " + ((lr.get("decision") or {}).get("recommendation") or "see the chart") if lr["tested"]
+                else "Not run yet: 1.6e-3 is still the largest rate tested")
+            img, login = docker.get("image_state"), docker.get("login")
+            gpt_done = check.get("found") and check.get("finished") and check.get("stop") == "done"
+            put("gpt", "running" if run_key in ("image", "check") else "done" if gpt_done else "ready",
+                "Live round finished: " + ("an edit was kept" if check.get("accepted") else "no edit kept") if gpt_done
+                else "Image " + ({"ok": "ready", "stale": "out of date", "missing": "not built"}.get(img or "", "not checked")) + " · "
+                + ("logged in" if login else "not logged in" if login is False else "login not checked"))
+            pdone, ptot = count(prev_grid)
+            put("preview", "running" if run_key in ("preview", "preview_report") else "done" if prev_rep and pdone == ptot and prev_pool["status"] == "done" else "ready",
+                f"{pdone} of {ptot} runs, jump pool {'done' if prev_pool['status'] == 'done' else 'not done'}" + (", report ready" if prev_rep else ""),
+                progress=[pdone + (prev_pool["status"] == "done"), ptot + 1])
+            r12 = [s for s in repl["seeds"] if s["seed"] in (1, 2)]
+            put("replicate", "running" if run_key == "replicate" or any(s["running"] for s in r12) else
+                "done" if len(r12) == 2 and all(s["done"] for s in r12) else "ready",
+                f"{sum(s['done'] for s in r12)} of 2 seeds finished", progress=[sum(s["done"] for s in r12), 2])
+            dec = prog.get("decisions")
+            put("decide", "running" if run_key == "freeze" else "done" if frozen else "ready" if dec else "todo",
+                "Protocol frozen " + str((freeze or {}).get("frozen_at") or "") if frozen else "Decisions saved, ready to freeze" if dec
+                else "Decisions not taken yet")
+            core_running = run_key in ("core", "report")
+            blocked = not frozen
+            a_done, a_tot = count(core, NON_LLM)
+            g_done, g_tot = count(core, GPT_CONDS)
+            b_done, b_tot = count(pools)
+            m_done, m_tot = count(core, [MATCHED])
+            gpt_rounds = sum(v["rounds"] for k, v in core.items() if k.split("|")[0] in GPT_CONDS)
+
+            def core_status(done: int, tot: int) -> str:
+                return "done" if done == tot else "blocked" if blocked else "running" if core_running else "ready"
+
+            put("core_a", core_status(a_done, a_tot), f"{a_done} of {a_tot} runs finished", progress=[a_done, a_tot])
+            put("core_gpt", core_status(g_done, g_tot), f"{g_done} of {g_tot} runs, {gpt_rounds} of {g_tot * 3} GPT rounds",
+                progress=[gpt_rounds, g_tot * 3])
+            put("core_b", core_status(b_done, b_tot), f"{b_done} of {b_tot} pools finished", progress=[b_done, b_tot])
+            rep_fresh = bool(core_rep) and m_done == m_tot
+            put("core_report", "done" if rep_fresh else "blocked" if blocked else "running" if core_running else "ready",
+                f"{m_done} of {m_tot} compute-matched runs" + (", report ready" if core_rep else ""), progress=[m_done, m_tot])
+            man = prog.get("manual") or {}
+            put("analysis", "done" if (man.get("analysis") or {}).get("done") else "ready" if core_rep else "blocked",
+                "Report ready to analyse" if core_rep else "Waits for the core report")
+            put("poster", "done" if (man.get("poster") or {}).get("done") else "ready", "PDF due Dec 2, session Dec 4")
+            put("test_eval", "running" if run_key == "test_eval" else "done" if test else "ready" if frozen and core_rep else "blocked",
+                "Evaluated " + str(test.get("evaluated_at") or "") if test else "Runs once, after the analysis is written down")
+            put("final", "done" if (man.get("final") or {}).get("done") else "ready", "Due Dec 10")
+
+            return {"now": time.time(), "root": str(self.root), "study": self.study, "preview_study": self.preview_study(),
+                    "frozen": frozen, "steps": st, "progress": prog, "git": git, "docker": docker, "lr": lr, "check": check,
+                    "preview": {"grid": prev_grid, "pool": prev_pool, "report": prev_rep, "old_report": old_rep, "conds": PREVIEW_CONDS, "seeds": PREVIEW_SEEDS},
+                    "replication": repl,
+                    "core": {"grid": core, "pools": pools, "report": core_rep, "conds": EVAL_A, "seeds": seeds, "pool_names": POOLS},
+                    "freeze": freeze, "test": test, "config": {"lr": (cfg.get("optim") or {}).get("lr"), "editor": cfg.get("editor") or {}},
+                    "jobs": list(reversed(self.jobs.jobs[-30:])), "running": running,
+                    "commands": {k: {"title": v["title"], "command": " ".join(f'{a}="{b}"' for a, b in v.get("env", {}).items() if a == "STAGES")
+                                     + (" " if v.get("env") else "") + " ".join(v["argv"])} for k, v in self.spec.items()},
+                    "terminal": sys.platform == "darwin"}
+
+    def open_terminal(self, action: str) -> None:
+        cmds = {"login": 'STAGES="login" bash scripts/prepare_freeze.sh', "commit": "git status"}
+        if action not in cmds:
+            raise ValueError("unknown terminal action")
+        if sys.platform != "darwin":
+            raise RuntimeError("opening a terminal works on macOS only; run the command shown instead")
+        line = f"cd {shlex.quote(str(self.root))} && {cmds[action]}"
+        apple = line.replace("\\", "\\\\").replace('"', '\\"')
+        subprocess.run(["osascript", "-e", 'tell application "Terminal" to activate',
+                        "-e", f'tell application "Terminal" to do script "{apple}"'], check=False, timeout=15)

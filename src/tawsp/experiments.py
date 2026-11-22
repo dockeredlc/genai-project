@@ -29,7 +29,7 @@ from .data import Corpus, prepare_corpus
 from .evaluate import evaluate
 from .patches import Patch, apply_patch, check_patch, current_weights, load_patches, save_patches, verify_applied_difference
 from .proposers import RoundContext, make_proposer, svd_randomize
-from .selection import _significance, history_entry, run_round, select_index
+from .selection import KEPT_WEIGHTS_KEY, _significance, history_entry, run_round, select_index
 from .trainer import Trainer, TrainState, states_equal
 from .utils import (
     append_jsonl,
@@ -67,6 +67,7 @@ def _check_protocol(cfg: Config, protocol: dict[str, Any] | None) -> dict[str, A
         return {"frozen": False}
     from .editor.prompts import PROMPT_VERSION, SYSTEM_TEMPLATE
     from .editor.workspace import TOOL_SPECS
+    from .expr import LANGUAGE_REFERENCE
     from .utils import sha256_json, sha256_text
 
     problems = []
@@ -76,6 +77,14 @@ def _check_protocol(cfg: Config, protocol: dict[str, Any] | None) -> dict[str, A
         problems.append("editor prompt differs from the frozen protocol")
     if sha256_json(TOOL_SPECS) != protocol["tool_specs_sha256"]:
         problems.append("editor tool specs differ from the frozen protocol")
+    if "language_reference_sha256" in protocol and sha256_text(LANGUAGE_REFERENCE) != protocol["language_reference_sha256"]:
+        problems.append("editor expression-language reference differs from the frozen protocol")
+    frozen_editor = protocol.get("editor") or {}
+    if cfg.editor.backend == "codex" and "codex_image" in frozen_editor:
+        if cfg.editor.codex_image != frozen_editor["codex_image"]:
+            problems.append(f"editor image {cfg.editor.codex_image} differs from the frozen {frozen_editor['codex_image']}")
+        if list(cfg.editor.codex_extra_args) != list(frozen_editor.get("codex_extra_args", [])):
+            problems.append("editor.codex_extra_args differ from the frozen protocol")
     if problems:
         raise RuntimeError("protocol violation: " + "; ".join(problems))
     code_ok = code_fingerprint() == protocol.get("code_fingerprint")
@@ -196,11 +205,15 @@ def run_policy(
         return row
 
     rounds = sorted(r for r in cfg.edit.rounds if 0 < r < T) if proposer is not None else []
+    # movement anchor: editable weights as kept at the previous round (initialization before the first)
+    anchor_step: int | None = None
+    anchor_weights: dict[str, np.ndarray] | None = None
     if resume:
         trainer.restore(TrainState(**resume["state"]))
         pending = list(resume["pending"])
         history = list(resume["history"])
         round_records = list(resume["round_records"])
+        anchor_step, anchor_weights = resume.get("anchor_step"), resume.get("anchor_weights")
         rows = read_jsonl(metrics_path)[: int(resume["n_metrics_rows"])]
         metrics_path.write_text("".join(json.dumps(r) + "\n" for r in rows))
         n_rows = len(rows)
@@ -217,6 +230,8 @@ def run_policy(
         pending = list(rounds)
         history = []
         round_records = []
+        if proposer is not None:
+            anchor_step, anchor_weights = trainer.step, current_weights(trainer.model)
     save_snaps = condition in cfg.train.snapshot_conditions
     while trainer.step < T:
         while pending and pending[0] < trainer.step:  # a lookahead jumped past a round step
@@ -240,6 +255,8 @@ def run_policy(
                 wall_seconds=time.time() - t_start,
                 config_hash=cfg.hash(),
                 protocol_hash=prot.get("protocol_hash"),
+                anchor_step=anchor_step,
+                anchor_weights=anchor_weights,
             )
             pending.pop(0)
             if verbose:
@@ -247,7 +264,9 @@ def run_policy(
             rec = run_round(
                 trainer, proposer, cfg, evals, horizon, rounds.index(t), len(rounds), history,
                 archive_dir=run_dir / "rounds" / f"step_{t}", tag=condition,
+                anchor_step=anchor_step, anchor_weights=anchor_weights,
             )
+            anchor_step, anchor_weights = t, rec.pop(KEPT_WEIGHTS_KEY)
             history.append(history_entry(rec, reveal=cfg.editor.reveal_kept_edit))
             round_records.append(_compact_round(rec))
             log_eval("post_round")
@@ -373,6 +392,27 @@ def _base_state_at(
     return sha256_file(cache_path)
 
 
+def previous_round_step(cfg: Config, t: int) -> int:
+    """The editing round before step t (0 = initialization): the movement anchor for a round at t."""
+    return max([r for r in cfg.edit.rounds if r < t], default=0)
+
+
+def adamw_weights_at(
+    cfg: Config, corpus: Corpus, device: torch.device, seed: int, step: int, out_root: str | Path | None
+) -> dict[str, np.ndarray]:
+    """Editable weights of the plain AdamW run at ``step``: its saved snapshot, else replayed from init
+    (training is deterministic, so both give the same weights; the replay is not charged to any ledger)."""
+    tr = Trainer(cfg, corpus, seed, device, Ledger())
+    snap = run_dir_for(cfg, "adamw", seed, out_root) / "snapshots" / f"step_{step}.pt"
+    if step > 0 and snap.exists():
+        tr.load(snap)
+        if tr.step != step:
+            raise RuntimeError(f"{snap} holds step {tr.step}, expected {step}")
+    elif step > 0:
+        tr.run_steps(step, category="main_step")
+    return current_weights(tr.model)
+
+
 def _base_sha_if_known(cfg: Config, seed: int, t: int, out_root: str | Path | None, cache_path: Path) -> str | None:
     snap = run_dir_for(cfg, "adamw", seed, out_root) / "snapshots" / f"step_{t}.pt"
     for path in (snap, cache_path):
@@ -391,12 +431,13 @@ def run_shared(
     device: torch.device | str | None = None,
     force: bool = False,
     verbose: bool = True,
+    protocol: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     out = study_root(cfg, out_root) / "shared" / pool / f"seed_{seed}"
     t = cfg.study.shared_step
     if (out / "summary.json").exists() and not force:
         summ = read_json(out / "summary.json")
-        _assert_reusable(summ, cfg, None, out)
+        _assert_reusable(summ, cfg, protocol, out)
         now = _base_sha_if_known(cfg, seed, t, out_root, out / "base_state.pt")
         if now is not None and summ.get("base_state_sha256") not in (None, now):
             raise RuntimeError(f"{out} was computed from a different AdamW checkpoint; re-run with --force")
@@ -410,6 +451,7 @@ def run_shared(
             shutil.copytree(old / "pool", out / "pool")
             if (old / "base_state.pt").exists():
                 shutil.copy2(old / "base_state.pt", out / "base_state.pt")
+    prot = _check_protocol(cfg, protocol)
     out.mkdir(parents=True, exist_ok=True)
     corpus, dev = _setup(cfg, corpus, device)
     evals = {k: corpus.evals[k].to(dev) for k in ("selection", "audit")}
@@ -429,8 +471,13 @@ def run_shared(
     else:
         proposer = make_proposer(pool, cfg, seed=seed, condition=f"shared_{pool}")
         if proposer is None:
-            raise ValueError("pool kind must be llm | random | gradient | scripted")
-        ctx = RoundContext(trainer, cfg, t, 0, 1, h, [], out / "pool", tag=f"shared_{pool}")
+            raise ValueError("pool kind must be llm | random | gradient | jump | scripted")
+        anchor_step = anchor_w = None
+        if pool in ("jump", "llm"):  # the jump rule and the editor's movement tool: AdamW's movement since the previous round
+            anchor_step = previous_round_step(cfg, t)
+            anchor_w = adamw_weights_at(cfg, corpus, dev, seed, anchor_step, out_root)
+        ctx = RoundContext(trainer, cfg, t, 0, 1, h, [], out / "pool", tag=f"shared_{pool}",
+                           anchor_step=anchor_step, anchor_weights=anchor_w)
         (out / "pool").mkdir(parents=True, exist_ok=True)
         prop = proposer.propose(ctx)
         if not states_equal(s_t, trainer.snapshot()):
@@ -528,6 +575,7 @@ def run_shared(
         "seed": seed,
         "pool_kind": pool,
         "config_hash": cfg.hash(),
+        "protocol": prot,
         "base_state_sha256": base_sha,
         "t": t,
         "T": T,
@@ -548,6 +596,82 @@ def run_shared(
         "selectors_agree": imm == look,
         "ledger": ledger.to_dict(),
     }
+    write_json(out / "summary.json", summary)
+    return summary
+
+
+# ----------------------------------------------------------------------------- live editor check
+
+
+def run_editor_check(
+    cfg: Config,
+    seed: int,
+    step: int | None = None,
+    *,
+    select: bool = False,
+    out_root: str | Path | None = None,
+    device: torch.device | str | None = None,
+) -> dict[str, Any]:
+    """One live editor round outside any study run: the pipeline and isolation check before freezing.
+
+    Rebuilds the plain AdamW state at ``step`` for ``seed`` (its snapshot if saved, else trained), with
+    the movement anchor at the previous round, runs the configured LLM editor once, and archives the
+    transcript, tool log and proposals under ``<study>/editor_check/seed_<s>/step_<t>-<time>/``. With
+    ``select`` every candidate and the no-op are also continued for h updates and selected, exactly as
+    in a TA-WSP round. Evaluation seeds are refused: they stay sealed until the protocol is frozen.
+    """
+    if seed in cfg.study.eval_seeds:
+        raise ValueError(f"seed {seed} is an evaluation seed; use a pilot or preview seed (e.g. 201)")
+    T = cfg.train.total_steps
+    t = int(step if step is not None else cfg.study.shared_step)
+    if not 0 < t < T:
+        raise ValueError(f"step must be in (0, {T})")
+    corpus, dev = _setup(cfg, None, device)
+    ledger = Ledger()
+    trainer = Trainer(cfg, corpus, seed, dev, ledger)
+    snap = run_dir_for(cfg, "adamw", seed, out_root) / "snapshots" / f"step_{t}.pt"
+    if snap.exists():
+        trainer.load(snap)
+    else:
+        print(f"[editor-check] training AdamW seed {seed} to step {t} (no snapshot at {snap})", flush=True)
+        trainer.run_steps(t)
+    anchor_step = previous_round_step(cfg, t)
+    anchor_w = adamw_weights_at(cfg, corpus, dev, seed, anchor_step, out_root)
+    out = study_root(cfg, out_root) / "editor_check" / f"seed_{seed}" / f"step_{t}-{time.strftime('%Y%m%d-%H%M%S')}"
+    out.mkdir(parents=True, exist_ok=True)
+    rounds = sorted(r for r in cfg.edit.rounds if 0 < r < T)
+    r_idx = rounds.index(t) if t in rounds else 0
+    proposer = make_proposer("llm", cfg, seed=seed, condition="editor_check")
+    assert proposer is not None
+    write_json(out / "config.json", {"seed": seed, "step": t, "select": select, "config_hash": cfg.hash(), "config": cfg.to_dict()})
+    t0 = time.time()
+    summary: dict[str, Any] = {"seed": seed, "step": t, "anchor_step": anchor_step, "backend": cfg.editor.backend,
+                               "model": cfg.editor.model, "effort": cfg.editor.effort, "archive": str(out)}
+    if select:
+        evals = {k: corpus.evals[k].to(dev) for k in ("selection", "audit")}
+        rec = run_round(trainer, proposer, cfg, evals, cfg.edit.horizon, r_idx, len(rounds), [], archive_dir=out,
+                        tag="editor_check", anchor_step=anchor_step, anchor_weights=anchor_w)
+        rec.pop(KEPT_WEIGHTS_KEY, None)
+        comp = _compact_round(rec)
+        summary.update({"round": comp, "accepted_edit": comp["accepted_edit"], "proposal_cost": rec["proposal_cost"],
+                        "editor_stop": comp["editor_stop"], "workspace_calls": (rec.get("proposal_info") or {}).get("workspace_calls")})
+    else:
+        s_t = trainer.snapshot()
+        ctx = RoundContext(trainer, cfg, t, r_idx, len(rounds), cfg.edit.horizon, [], out, tag="editor_check",
+                           anchor_step=anchor_step, anchor_weights=anchor_w)
+        prop = proposer.propose(ctx)
+        if not states_equal(s_t, trainer.snapshot()):
+            raise RuntimeError("the editor modified the trainer state")
+        W = current_weights(trainer.model)
+        save_patches(out / "proposals", prop.patches)
+        summary.update({
+            "editor_stop": prop.info.get("stop"),
+            "workspace_calls": prop.info.get("workspace_calls"),
+            "proposal_cost": prop.cost,
+            "candidates": [{**p.summary(W), "admissible": check_patch(p, W, cfg.edit).ok} for p in prop.patches],
+            "invalid_attempts": [a.get("error") for a in prop.attempts if not a.get("valid")],
+        })
+    summary["wall_seconds"] = time.time() - t0
     write_json(out / "summary.json", summary)
     return summary
 
@@ -621,11 +745,28 @@ def run_compute_matched(
 # ----------------------------------------------------------------------------- protocol / test
 
 
-def freeze_protocol(cfg: Config, path: str | Path, notes: str = "") -> dict[str, Any]:
+def freeze_protocol(cfg: Config, path: str | Path, notes: str = "", force: bool = False) -> dict[str, Any]:
     from .editor.prompts import PROMPT_VERSION, SYSTEM_TEMPLATE
     from .editor.workspace import TOOL_SPECS
+    from .expr import LANGUAGE_REFERENCE
     from .utils import sha256_json, sha256_text
 
+    path = Path(path)
+    if path.exists():
+        if not force:
+            raise RuntimeError(f"{path} already exists (the protocol is frozen). Re-freezing changes the recipe that "
+                               "evaluation runs are checked against; pass --force to archive it and freeze again.")
+        _archive(path)
+    editor: dict[str, Any] = {
+        "backend": cfg.editor.backend,
+        "model": cfg.editor.model,
+        "effort": cfg.editor.effort,
+        "fallbacks": cfg.editor.fallbacks,
+    }
+    if cfg.editor.backend == "codex":
+        from .editor.codex import image_provenance
+
+        editor.update(image_provenance(cfg))
     corpus = prepare_corpus(cfg.data)
     protocol = {
         "frozen_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -634,14 +775,11 @@ def freeze_protocol(cfg: Config, path: str | Path, notes: str = "") -> dict[str,
         "code_fingerprint": code_fingerprint(),
         "prompt_version": PROMPT_VERSION,
         "system_template_sha256": sha256_text(SYSTEM_TEMPLATE),
+        "language_reference_sha256": sha256_text(LANGUAGE_REFERENCE),
         "tool_specs_sha256": sha256_json(TOOL_SPECS),
         "data_fingerprint": corpus.manifest.get("fingerprint"),
-        "editor": {
-            "backend": cfg.editor.backend,
-            "model": cfg.editor.model,
-            "effort": cfg.editor.effort,
-            "fallbacks": cfg.editor.fallbacks,
-        },
+        "editor": editor,
+        "conditions": {c: CONDITIONS[c]["desc"] for c in CONDITIONS},
         "budgets": {
             "inspection": cfg.edit.inspection_budget,
             "probe_batches": cfg.edit.probe_budget,

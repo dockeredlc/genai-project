@@ -220,6 +220,8 @@ class ClaudeCodeEditor:
                         except json.JSONDecodeError:
                             continue
                         events.append(ev)
+                        if ws.live is not None:
+                            ws.live.editor_event(ev, "claude_code")
                         if ev.get("type") == "system" and ev.get("subtype") == "init" and init_ev is None:
                             init_ev = ev
                             bad = self._check_init(ev, allowed)

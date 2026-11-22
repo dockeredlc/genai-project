@@ -1,4 +1,4 @@
-"""Candidate generators: LLM editor, random control, gradient control, replay.
+"""Candidate generators: LLM editor, random control, gradient control, jump baseline, replay.
 
 Every proposer returns at most ``edit.max_candidates`` admissible patches for the
 current student state. Proposers read the student but never modify the trainer.
@@ -36,6 +36,11 @@ class RoundContext:
     history: list[dict[str, Any]] = field(default_factory=list)
     archive_dir: Path | None = None
     tag: str = ""
+    # The run's editable weights at the previous round, as kept (after that round's winning edit), or at
+    # initialization before the first round. The jump baseline and the editor's movement tool use
+    # W_now - anchor_weights, "how each matrix moved since the last round". None: not available.
+    anchor_step: int | None = None
+    anchor_weights: dict[str, np.ndarray] | None = None
 
 
 @dataclass
@@ -182,6 +187,70 @@ class GradientProposer(Proposer):
         return out
 
 
+# --------------------------------------------------------------------------- jump baseline
+
+
+def trajectory_patches(
+    cfg: Config,
+    W_now: dict[str, np.ndarray],
+    W_prev: dict[str, np.ndarray],
+    step: int,
+    source: str = "trajectory",
+) -> list[Patch]:
+    """'Jump along the path': extrapolate the recent training trajectory W_now - W_prev.
+
+    Same constraints and presets as the gradient control: the ``max_matrices`` matrices
+    that moved most (relative to their norm), the rank-``max_rank`` truncation of each
+    matrix's movement, scaled to ``magnitudes`` x the cap. The jump continues in the
+    direction training was already going, i.e. along its slow, consistent directions.
+    With the main config (max_rank 64, max_matrices 18) this is the full movement of
+    every editable matrix.
+    """
+    e = cfg.edit
+    move = {n: W_now[n] - W_prev[n] for n in W_now}
+    rel = {n: float(np.linalg.norm(move[n]) / max(np.linalg.norm(W_now[n]), 1e-30)) for n in move}
+    top = sorted(rel, key=lambda n: -rel[n])[: e.max_matrices]
+    unit, captured = {}, {}
+    for n in top:
+        D = _rank_r_direction(move[n], e.max_rank)
+        captured[n] = float(np.linalg.norm(D) ** 2 / max(np.linalg.norm(move[n]) ** 2, 1e-30))
+        unit[n] = D / max(np.linalg.norm(D), 1e-30)
+    patches = []
+    for k, frac in enumerate(e.magnitudes[: e.max_candidates]):
+        edits = []
+        for n in top:
+            D = unit[n] * (frac * e.rho * np.linalg.norm(W_now[n]) * (1 - 1e-12))
+            U, S, Vt = np.linalg.svd(D, full_matrices=False)
+            r = e.max_rank
+            edits.append(MatrixEdit(n, U[:, :r] * S[:r], Vt[:r]))
+        patches.append(Patch(edits, source=source, patch_id=f"{source}-s{step}-{k}",
+                             meta={"fraction": float(frac), "rel_move": {n: rel[n] for n in top}, "rank_energy_captured": captured}))
+    return patches
+
+
+class JumpProposer(Proposer):
+    """Jump baseline: continue the run's own movement since the previous round.
+
+    dW is proportional to W_t - W_prev, where W_prev is the run's weights as kept at
+    the previous round (after its winning edit), or at initialization for the first
+    round (``RoundContext.anchor_weights``). Candidates use the magnitude presets, like
+    the random and gradient controls. No extra student compute.
+    """
+
+    name = "jump"
+
+    def propose(self, ctx: RoundContext) -> ProposalResult:
+        if ctx.anchor_weights is None:
+            raise RuntimeError("the jump baseline needs the previous round's weights (RoundContext.anchor_weights)")
+        W = current_weights(ctx.trainer.model)
+        patches = trajectory_patches(ctx.cfg, W, ctx.anchor_weights, ctx.step, source="jump")
+        lag = None if ctx.anchor_step is None else ctx.step - ctx.anchor_step
+        for p in patches:
+            p.meta["anchor_step"] = ctx.anchor_step
+        return ProposalResult(patches, info={"proposer": self.name, "anchor_step": ctx.anchor_step, "lag": lag,
+                                             "rel_move": patches[0].meta["rel_move"] if patches else {}})
+
+
 # --------------------------------------------------------------------------- randomizations
 
 
@@ -255,11 +324,11 @@ class ReplayProposer(Proposer):
 # --------------------------------------------------------------------------- editor (LLM / scripted)
 
 
-LLM_BACKENDS = ("claude", "claude_code")
+LLM_BACKENDS = ("claude", "claude_code", "codex")
 
 
 class EditorProposer(Proposer):
-    """Runs an editor (Claude or the scripted stand-in) through the restricted workspace."""
+    """Runs an editor (Claude, GPT through Codex, or the scripted stand-in) through the restricted workspace."""
 
     def __init__(self, backend: str, cfg: Config):
         from .editor import make_editor
@@ -274,10 +343,26 @@ class EditorProposer(Proposer):
     def propose(self, ctx: RoundContext) -> ProposalResult:
         from .editor.workspace import EditorWorkspace
 
+        from .editor.live import FILENAME, LiveLog
+
         ws = EditorWorkspace(ctx, source="llm" if self.is_llm else self.backend)
+        ecfg = ctx.cfg.editor
+        live = LiveLog(ctx.archive_dir / FILENAME if ctx.archive_dir is not None else None)
+        ws.live = live
+        live.emit("round_start", backend=self.backend, model=ecfg.model if self.is_llm else None,
+                  effort=ecfg.effort if self.is_llm else None, step=ctx.step, round_index=ctx.round_index,
+                  rounds_total=ctx.rounds_total, horizon=ctx.horizon, seed=ctx.trainer.seed, tag=ctx.tag,
+                  total_steps=ctx.cfg.train.total_steps, rho=ctx.cfg.edit.rho, budgets=ws.budget_status())
         t0 = time.perf_counter()
-        out = self.editor.run_round(ws, ctx.archive_dir)
+        try:
+            out = self.editor.run_round(ws, ctx.archive_dir)
+        except Exception as e:
+            live.emit("round_end", stop="error", error=f"{type(e).__name__}: {e}"[:2000],
+                      wall_seconds=round(time.perf_counter() - t0, 2))
+            raise
         wall = time.perf_counter() - t0
+        live.emit("round_end", stop=out.get("stop"), wall_seconds=round(wall, 2), cost=out.get("cost", {}),
+                  candidates=len(ws.candidates))
         cost = {
             "editor_wall_seconds": wall,
             "inspection_calls_used": ctx.cfg.edit.inspection_budget - ws.inspection_left,
@@ -308,6 +393,8 @@ def make_proposer(kind: str | None, cfg: Config, seed: int | None = None, condit
         return RandomProposer()
     if kind == "gradient":
         return GradientProposer()
+    if kind == "jump":
+        return JumpProposer()
     if kind == "llm":
         if cfg.editor.backend == "replay":
             if not cfg.editor.replay_dir:

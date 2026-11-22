@@ -263,6 +263,13 @@ class ClaudeEditor:
                     }
                 )
                 messages.append({"role": "assistant", "content": echo})
+                if ws.live is not None:  # editor UI side channel (same event shape as Claude Code's stream-json)
+                    plain = turns[-1]["response"] if isinstance(turns[-1]["response"], dict) else {}
+                    ws.live.editor_event({"type": "assistant", "message": {"content": plain.get("content") or []}},
+                                         "claude_code")
+                    ws.live.emit("usage", usage={k: usage[k] for k in ("input_tokens", "output_tokens",
+                                                                        "cache_read_tokens", "cache_write_tokens")},
+                                 usd=usage["usd"])
 
                 if stop_reason == "refusal":
                     stop = "refusal"

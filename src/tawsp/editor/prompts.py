@@ -15,13 +15,15 @@ from ..utils import sha256_json, sha256_text
 if TYPE_CHECKING:
     from .workspace import EditorWorkspace
 
-PROMPT_VERSION = "tawsp-editor-v1"
+# v2 (2026-11-22): rank and matrix limits come from the config (full rank, all 18 matrices in the main
+# study), and the editor is told about get_movement and the M / MU / MS / MVt expression variables.
+PROMPT_VERSION = "tawsp-editor-v2"
 
 SYSTEM_TEMPLATE = """\
 You are the weight editor in a machine-learning experiment on weight-space programming during training. \
 A small GPT-2-style language model (the "student") is being trained from scratch on WikiText-2 with AdamW. \
 At a few fixed points during training you inspect the student and may propose up to {max_candidates} \
-alternative low-rank edits to its weight matrices. You act only through the tools provided.
+alternative edits to its weight matrices. You act only through the tools provided.
 
 What happens to your proposals: the harness compares every admissible candidate, and the option of making \
 no edit, on held-out text you never see, and keeps at most one. Training then resumes and continues with \
@@ -45,9 +47,7 @@ An admissible patch edits at most {max_matrices} distinct matrices. For each edi
 B (out x r) and A (r x in) with 1 <= r <= {max_rank}; the change is dW = B @ A and must satisfy \
 ||dW||_F <= rho * ||W||_F with rho = {rho}, where W is the matrix as it is now. Setting scale_to_cap to \
 f in (0, 1] makes the harness rescale dW to exactly f * rho * ||W||_F, which is the easiest way to respect the \
-cap. Two consequences of these constraints: each matrix may move by at most {rho_pct} of its Frobenius norm, \
-and uniformly rescaling a whole head, neuron block or matrix is NOT low-rank. A low-rank edit changes how the \
-matrix acts on one or two input directions.
+cap. Each edited matrix may therefore move by at most {rho_pct} of its Frobenius norm. {rank_note}
 
 Budgets for this round: {inspection} inspection calls (every tool except submit_candidate and finish_round \
 costs one), {probe} training-probe forward batches (activation_stats uses 1; probe_patch uses num_batches), \
@@ -58,6 +58,10 @@ probe_patch reports the training loss of a hypothetical patch against the unpatc
 training batches (forward passes only, dropout off). It is a cheap and noisy signal of the patch's immediate \
 effect on training data. It is not the held-out criterion and says nothing directly about the long-run effect.
 
+get_movement shows how each editable matrix moved since the previous round (since initialization before the \
+first round): M = W_now - W_prev, where W_prev is the student's weights as kept at that round. It describes \
+the recent training trajectory only and contains no held-out information.
+
 {language}
 
 Examples:
@@ -66,7 +70,7 @@ Examples:
 - A rank-2 change built from two singular directions:
   {{"matrix": "L0.attn.v", "B": "stack_cols(U[:, 0], U[:, 1])", "A": "stack_rows(-Vt[0], 0.5 * Vt[1])", "scale_to_cap": 1.0}}
 - Scale up neuron 17's input weights (rank 1):
-  {{"matrix": "L2.mlp.fc", "B": "basis(d_mlp, 17)", "A": "W[17:18, :]", "scale_to_cap": 0.3}}
+  {{"matrix": "L2.mlp.fc", "B": "basis(d_mlp, 17)", "A": "W[17:18, :]", "scale_to_cap": 0.3}}{movement_block}
 
 Work economically: use what each tool result tells you, and do not spend budget re-reading information you \
 already have. Give each submission a concise rationale (one to three sentences stating the hypothesis). \
@@ -74,9 +78,47 @@ Diverse candidates are more useful than three variants of one idea, but submit o
 genuinely improve the final model."""
 
 
+def _rank_texts(max_rank: int, d_model: int) -> tuple[str, str]:
+    """The rank sentence and the movement example, both correct for the configured rank limit."""
+    full = max_rank >= d_model  # every editable matrix has min(out, in) = d_model
+    if full:
+        note = (f"With r up to {max_rank} = d_model, any change to a matrix is allowed (full rank); "
+                "a patch may combine edits to several matrices.")
+        b, a, what = "MU * MS", "MVt", "at full rank"
+    else:
+        note = (f"A rank-{max_rank} edit changes how the matrix acts on at most {max_rank} input direction(s), so "
+                "uniformly rescaling a whole head, neuron block or matrix is NOT allowed.")
+        b, a, what = f"MU[:, 0:{max_rank}] * MS[0:{max_rank}]", f"MVt[0:{max_rank}, :]", f"along its top {max_rank} direction(s)"
+    example = (f"Continue L0.attn.q's movement since the previous round {what}, at a quarter of the cap:\n"
+               f'  {{"matrix": "L0.attn.q", "B": "{b}", "A": "{a}", "scale_to_cap": 0.25}}')
+    return note, example
+
+
+MOVEMENT_EXAMPLES = ("continue", "both", "none")
+
+
+def movement_block(option: str, max_rank: int, d_model: int) -> str:
+    """The prompt's movement example(s), each as a new '- ' list item; empty for \"none\"."""
+    if option not in MOVEMENT_EXAMPLES:
+        raise ValueError(f"editor.movement_example must be one of {MOVEMENT_EXAMPLES}, got {option!r}")
+    if option == "none":
+        return ""
+    _, example = _rank_texts(max_rank, d_model)
+    if option == "continue":
+        return "\n- " + example
+    full = max_rank >= d_model
+    b = "MU * MS" if full else f"MU[:, 0:{max_rank}] * MS[0:{max_rank}]"
+    a = "MVt" if full else f"MVt[0:{max_rank}, :]"
+    what = "at full rank" if full else f"along its top {max_rank} direction(s)"
+    undo = (f"Undo part of L0.attn.q's movement since the previous round {what}, at a quarter of the cap:\n"
+            f'  {{"matrix": "L0.attn.q", "B": "-{b}", "A": "{a}", "scale_to_cap": 0.25}}')
+    return "\n- " + example + "\n- " + undo
+
+
 def render_system_prompt(ws: "EditorWorkspace") -> str:
     c = ws.cfg
     hd = c.model.d_model // c.model.n_head
+    rank_note, _ = _rank_texts(c.edit.max_rank, c.model.d_model)
     return SYSTEM_TEMPLATE.format(
         max_candidates=c.edit.max_candidates,
         n_layer=c.model.n_layer,
@@ -101,6 +143,8 @@ def render_system_prompt(ws: "EditorWorkspace") -> str:
         probe=c.edit.probe_budget,
         attempts=c.edit.max_candidates,
         language=LANGUAGE_REFERENCE,
+        rank_note=rank_note,
+        movement_block=movement_block(getattr(c.editor, "movement_example", "continue"), c.edit.max_rank, c.model.d_model),
     )
 
 
