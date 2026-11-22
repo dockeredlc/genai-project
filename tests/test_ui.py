@@ -185,3 +185,74 @@ def test_plan_http_guards(tmp_path: Path) -> None:
         assert "steps" in json.load(urllib.request.urlopen(base + "/api/plan"))
     finally:
         httpd.shutdown()
+
+
+def test_live_progress_for_each_stage(tmp_path: Path) -> None:
+    """Every runnable stage reports what it is doing from its files, without crashing on partial data."""
+    import time as _t
+
+    plan = _plan_repo(tmp_path)
+    runs, logs = tmp_path / "runs", tmp_path / "runs" / "logs" / "ui_jobs"
+    logs.mkdir(parents=True)
+
+    def job(key: str, log_text: str = "") -> dict:
+        log = logs / f"{key}.log"
+        log.write_text(log_text)
+        return {"id": key, "key": key, "title": key, "status": "running", "started": _t.time() - 60, "log": str(log)}
+
+    def metrics(d: Path, steps: list[int]) -> None:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "metrics.jsonl").write_text("".join(json.dumps({"step": s, "sel_nll": 6.0, "wall_seconds": 0.2 * s + 2}) + "\n" for s in steps))
+
+    metrics(runs / "wt2_main__pilot_lr0.0032" / "adamw" / "seed_101", [0, 250, 500])
+    lr = plan.live(job("lr"))
+    assert lr["items"][0]["state"] == "running" and 0 < lr["fraction"] < 1 and lr["eta_s"] > 0 and "update 500" in lr["now"]
+    metrics(runs / "wt2_preview_v2" / "adamw" / "seed_201", [0, 1000])
+    pv = plan.live(job("preview"))
+    assert len(pv["items"]) == 11 and "AdamW, seed 201" in pv["now"]
+    rd = runs / "nino_replication" / "seed_1"
+    rd.mkdir(parents=True)
+    (rd / "curve.jsonl").write_text(json.dumps({"completed_steps": 999, "val_ppl": 650.0, "wall_seconds": 900}) + "\n")
+    rp = plan.live(job("replicate"))
+    assert rp["items"][0]["state"] == "running" and rp["fraction"] > 0
+    metrics(runs / "wt2_main" / "adamw" / "seed_1", [0, 50])
+    core = plan.live(job("core"))
+    assert [i["label"] for i in core["items"]][0] == "Exp. A without LLM" and "seed 1" in core["now"]
+    ck = runs / "wt2_preview_v2" / "editor_check" / "seed_201" / "step_1000-x"
+    ck.mkdir(parents=True)
+    (ck / "live.jsonl").write_text("\n".join(json.dumps(e) for e in [
+        {"kind": "round_start", "budgets": {"inspection_calls_left": 20}},
+        {"kind": "tool", "tool": "matrix_stats", "budget_after": {"inspection_calls_left": 19}},
+        {"kind": "tool", "tool": "submit_candidate", "budget_after": {"inspection_calls_left": 19}}]) + "\n")
+    chk = plan.live(job("check"))
+    assert chk["round_id"].endswith("step_1000-x") and "1 of 3 candidates" in chk["now"]
+    assert plan.live(job("tests", "....  [ 52%]\n"))["fraction"] == 0.52
+    assert plan.live(job("image", "#7 [3/6] RUN npm i\n"))["fraction"] == 0.5
+    assert plan.live(job("freeze"))["now"].startswith("Freezing")
+
+
+def test_share_export_and_import(tmp_path: Path) -> None:
+    """Results travel through plan/results/: small files only, and a teammate's own results are never overwritten."""
+    from tawsp.ui.share import export, import_, pending
+
+    mine, shared, theirs = tmp_path / "mine" / "runs", tmp_path / "plan" / "results", tmp_path / "theirs" / "runs"
+    (mine / "wt2_main" / "pilot").mkdir(parents=True)
+    (mine / "wt2_main" / "pilot" / "lr_decision.json").write_text('{"best_lr": 0.0016}')
+    run = mine / "wt2_main" / "tawsp" / "seed_1"
+    (run / "rounds" / "step_500").mkdir(parents=True)
+    (run / "summary.json").write_text("{}")
+    (run / "final_model.pt").write_bytes(b"x" * 100)  # checkpoints are never shared
+    (run / "rounds" / "step_500" / "live.jsonl").write_text('{"kind": "round_start"}\n')
+    assert set(pending(mine, shared)) == {"wt2_main/pilot/lr_decision.json", "wt2_main/tawsp/seed_1/summary.json",
+                                          "wt2_main/tawsp/seed_1/rounds/step_500/live.jsonl"}
+    assert len(export(mine, shared)) == 3 and pending(mine, shared) == []
+    assert not (shared / "wt2_main" / "tawsp" / "seed_1" / "final_model.pt").exists()
+    # a teammate with one result of their own
+    (theirs / "wt2_main" / "pilot").mkdir(parents=True)
+    (theirs / "wt2_main" / "pilot" / "lr_decision.json").write_text('{"best_lr": "theirs"}')
+    copied = import_(theirs, shared)
+    assert len(copied) == 2 and json.loads((theirs / "wt2_main" / "pilot" / "lr_decision.json").read_text()) == {"best_lr": "theirs"}
+    assert import_(theirs, shared) == []  # nothing new
+    (shared / "wt2_main" / "tawsp" / "seed_1" / "summary.json").write_text('{"updated": true}')  # the team shares an update
+    assert import_(theirs, shared) == ["wt2_main/tawsp/seed_1/summary.json"]
+    assert json.loads((theirs / "wt2_main" / "tawsp" / "seed_1" / "summary.json").read_text()) == {"updated": True}

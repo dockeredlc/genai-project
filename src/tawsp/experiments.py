@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import time
 import warnings
@@ -202,6 +203,9 @@ def run_policy(
         }
         append_jsonl(metrics_path, row)
         n_rows += 1
+        if verbose:  # progress for the log (the UI console shows it); stdout only, never part of a result
+            print(f"[{condition} s{seed}] update {trainer.step}/{T} ({phase}): selection loss {sel['nll']:.4f} "
+                  f"(perplexity {math.exp(min(sel['nll'], 50)):.1f}), {row['wall_seconds']:.0f}s elapsed", flush=True)
         return row
 
     rounds = sorted(r for r in cfg.edit.rounds if 0 < r < T) if proposer is not None else []

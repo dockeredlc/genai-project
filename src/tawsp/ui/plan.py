@@ -34,6 +34,9 @@ PREVIEW_SEEDS = [201, 202]
 CODE_PATHS = ["src", "scripts", "configs", "tests", "docker", "pyproject.toml", "uv.lock"]
 LR_CURRENT, LR_CANDIDATE = 1.6e-3, 3.2e-3
 MOVEMENT_OPTIONS = ("continue", "both", "none")
+COND_LABEL = {"adamw": "AdamW", "jump_lookahead": "Jump + lookahead", "jump_immediate": "Jump + immediate",
+              "gradient_lookahead": "Gradient + lookahead", "random_lookahead": "Random + lookahead", "immediate_wsp": "Immediate WSP",
+              "tawsp": "TA-WSP", "adamw_matched_tawsp_seconds": "AdamW, equal compute"}
 MANUAL_STEPS = ("analysis", "poster", "final")
 EXIT_MARK = "[ui] exit code "
 
@@ -145,11 +148,12 @@ class Jobs:
             raise ValueError(f"unknown step command {key!r}")
         with self.lock:
             self.refresh()
-            busy = self.running()
-            if busy:
-                raise RuntimeError(f"“{busy[0]['title']}” is still running. Wait for it, or stop it first: "
-                                   "the steps share the laptop's GPU.")
             sp = self.spec[key]
+            light = bool(sp.get("light"))
+            busy = [j for j in self.running() if bool(self.spec.get(j["key"], {}).get("light")) == light]
+            if busy:
+                raise RuntimeError(f"“{busy[0]['title']}” is still running. " + ("Wait for it to finish." if light else
+                                   "Wait for it, or stop it first: the steps share the laptop's GPU."))
             env_add = {**sp.get("env", {}), **(extra_env or {})}
             argv = sp["argv"]
             shown = " ".join(f"{k}={shlex.quote(v)}" for k, v in sp.get("env", {}).items())
@@ -256,6 +260,8 @@ class Plan:
                                "argv": [tawsp, "report", "--config", cfg, "--set", "study.name=wt2_preview_v2"]},
             "test_eval": {"title": "Test-set evaluation (once)",
                           "argv": [tawsp, "test-eval", "--config", cfg, "--protocol", prot, "--confirm-frozen"]},
+            "share": {"title": "Share results with the team", "argv": ["bash", "scripts/share_results.sh"], "light": True},
+            "update": {"title": "Get the team's latest", "argv": ["bash", "scripts/update_from_team.sh"], "light": True},
         }
 
     # ------------------------------------------------------------------------------------------ helpers
@@ -533,6 +539,198 @@ class Plan:
         return (f"Decisions ({d.get('by')}, {d.get('at')}): lr {d.get('lr')}; editor {ed.get('backend')} {ed.get('model')} "
                 f"at {ed.get('effort')} effort; movement example '{d.get('movement_example')}'. {d.get('note') or ''}").strip()
 
+
+    # ------------------------------------------------------------------------------------------ live progress
+    def _run_prog(self, d: Path, total: int) -> dict[str, Any]:
+        rows = _jsonl(d / "metrics.jsonl")
+        last = rows[-1] if rows else {}
+        done = (d / "summary.json").exists()
+        step = total if done else int(last.get("step") or 0)
+        wall = float(last.get("wall_seconds") or 0.0)
+        summ = _rj(d / "summary.json") if done else None
+        ppl = math.exp(min(last["sel_nll"], 50)) if _finite(last.get("sel_nll")) else None
+        return {"exists": d.exists(), "done": done, "step": step, "total": total, "ppl": ppl,
+                "wall": float((summ or {}).get("wall_seconds") or wall), "updated": _newest(d) if d.exists() else None,
+                "rate": wall / step if step > 0 and wall > 0 and not done else None}
+
+    @staticmethod
+    def _item(label: str, r: dict[str, Any], unit: str = "update") -> dict[str, Any]:
+        if r["done"]:
+            return {"label": label, "state": "done", "frac": 1.0,
+                    "text": "done" + (f" · perplexity {r['ppl']:.0f}" if r.get("ppl") else "") + (f" · {r['wall'] / 60:.0f} min" if r.get("wall") else "")}
+        if r["exists"] and r["step"] == 0:
+            return {"label": label, "state": "running", "frac": 0.0, "text": "starting"}
+        if r["exists"]:
+            return {"label": label, "state": "running", "frac": r["step"] / r["total"] if r["total"] else 0,
+                    "text": f"{unit} {r['step']:,} of {r['total']:,}" + (f" · perplexity {r['ppl']:.0f}" if r.get("ppl") else "")}
+        return {"label": label, "state": "waiting", "frac": 0.0, "text": "waiting"}
+
+    def _log_tail(self, job: dict[str, Any] | None, n: int = 4000) -> tuple[str, float | None]:
+        if not job:
+            return "", None
+        try:
+            path = Path(job["log"])
+            with open(path, "rb") as f:
+                f.seek(max(0, path.stat().st_size - n))
+                text = f.read().decode(errors="replace")
+            return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text), path.stat().st_mtime
+        except OSError:
+            return "", None
+
+    def live(self, job: dict[str, Any] | None) -> dict[str, Any] | None:
+        """What a running stage is doing now, read from its files: progress, items, time left."""
+        if job is None:
+            return None
+        key, now = job["key"], time.time()
+        tail, log_mtime = self._log_tail(job)
+        lines = [ln.rsplit("\r", 1)[-1].strip() for ln in tail.splitlines()]
+        last_line = next((ln for ln in reversed(lines) if ln and not ln.startswith("[ui]")), "")
+        out: dict[str, Any] = {"job": job["id"], "key": key, "title": job["title"], "fraction": None, "eta_s": None,
+                               "now": None, "items": [], "cadence": None, "last_line": last_line[:240],
+                               "log_age": now - log_mtime if log_mtime else None}
+        newest = log_mtime or 0.0
+        if key == "lr":
+            pc = _rj(self.root / "configs" / "pilot_v1.json") or {}
+            seeds = (pc.get("study") or {}).get("pilot_seeds") or [101, 102, 103]
+            total = (pc.get("train") or {}).get("total_steps") or 2000
+            base = self.runs / f"{self.study}__pilot_lr{LR_CANDIDATE}" / "adamw"
+            progs = [self._run_prog(base / f"seed_{s}", total) for s in seeds]
+            ref = [self._run_prog(d, total) for d in sorted((self.runs / f"{self.study}__pilot_lr{LR_CURRENT}" / "adamw").glob("seed_*"))]
+            ref_rate = next((r["wall"] / total for r in ref if r["done"] and r["wall"]), 0.3)
+            done_rates = [r["wall"] / total for r in progs if r["done"] and r["wall"]]
+            rate = next((r["rate"] for r in progs if r["rate"]), None) or (sum(done_rates) / len(done_rates) if done_rates else ref_rate)
+            done_steps = sum(r["step"] for r in progs)
+            out["fraction"] = done_steps / (total * len(progs))
+            out["eta_s"] = (total * len(progs) - done_steps) * rate + 10 * sum(not r["done"] for r in progs)
+            out["items"] = [self._item(f"Seed {s}", r) for s, r in zip(seeds, progs)]
+            cur = next(((s, r) for s, r in zip(seeds, progs) if r["exists"] and not r["done"]), None)
+            out["now"] = ((f"Training seed {cur[0]} ({seeds.index(cur[0]) + 1} of {len(seeds)}): just started" if cur[1]["step"] == 0 else
+                           f"Training seed {cur[0]} ({seeds.index(cur[0]) + 1} of {len(seeds)}): update {cur[1]['step']:,} of {total:,}"
+                           + (f", selection perplexity {cur[1]['ppl']:.0f}" if cur[1].get("ppl") else ""))) if cur else \
+                         ("All seeds finished; comparing with the earlier rates" if all(r["done"] for r in progs) else "Starting the next seed")
+            out["cadence"] = "a progress point every 250 updates (about every 35–75 s)"
+            newest = max([newest] + [r["updated"] or 0 for r in progs])
+        elif key in ("preview", "preview_report"):
+            pv = self.preview_study()
+            runs = [(s, c) for s in PREVIEW_SEEDS for c in PREVIEW_CONDS]
+            progs = [self._run_prog(self.runs / pv / c / f"seed_{s}", 2000) for s, c in runs]
+            pool = self.pools(pv, [201]).get("jump|201", {"status": "todo"})
+            rep = (self.runs / pv / "report.json").exists()
+            units = sum((r["step"] / r["total"]) for r in progs) + (pool["status"] == "done") + rep * 0.2
+            out["fraction"] = min(1.0, units / (len(progs) + 1.2))
+            done_walls = [r["wall"] for r in progs if r["done"] and r["wall"]]
+            per_run = sum(done_walls) / len(done_walls) if done_walls else next((r["rate"] * 2000 for r in progs if r["rate"]), 420.0)
+            remaining = sum(1 - r["step"] / r["total"] for r in progs) + (pool["status"] != "done") * 1.5
+            out["eta_s"] = remaining * per_run
+            out["items"] = [self._item(f"{COND_LABEL.get(c, c)}, seed {s}", r) for (s, c), r in zip(runs, progs)]
+            out["items"].append({"label": "Exp. B jump pool, seed 201", "state": "done" if pool["status"] == "done" else "running" if pool["status"] in ("running", "partial") else "waiting",
+                                 "frac": 1.0 if pool["status"] == "done" else 0.0, "text": pool["status"]})
+            cur = next(((s, c, r) for (s, c), r in zip(runs, progs) if r["exists"] and not r["done"]), None)
+            out["now"] = (f"{COND_LABEL.get(cur[1], cur[1])}, seed {cur[0]}: update {cur[2]['step']:,} of 2,000") if cur else \
+                         ("Experiment B: training the jump pool's candidates to the end" if all(r["done"] for r in progs) and pool["status"] != "done"
+                          else "Building the preview report" if all(r["done"] for r in progs) else "Starting the next run")
+            out["cadence"] = "a progress point every 50 updates"
+            newest = max([newest] + [r["updated"] or 0 for r in progs])
+        elif key == "replicate":
+            items, fr, eta = [], [], 0.0
+            for s in (1, 2):
+                d = self.runs / "nino_replication" / f"seed_{s}"
+                summ = _rj(d / "summary.json")
+                curve = (summ or {}).get("curve") or _jsonl(d / "curve.jsonl")
+                last = curve[-1] if curve else {}
+                total = 14000
+                step = total if summ else int(last.get("completed_steps") or 0)
+                wall = float(last.get("wall_seconds") or 0.0)
+                rate = wall / step if step else 13000 / 14000
+                fr.append(step / total)
+                eta += (total - step) * rate
+                items.append({"label": f"Seed {s}", "state": "done" if summ else "running" if d.exists() else "waiting", "frac": step / total,
+                              "text": ("done" if summ else f"update {step:,} of {total:,}" if d.exists() else "waiting")
+                              + (f" · perplexity {last['val_ppl']:.0f}" if _finite(last.get("val_ppl")) else "")})
+                newest = max(newest, _newest(d) if d.exists() else 0)
+            out.update(fraction=sum(fr) / 2, eta_s=eta, items=items, cadence="a progress point every 500 updates (about every 8 min)")
+            cur = next((it for it in items if it["state"] == "running"), None)
+            out["now"] = f"{cur['label']}: {cur['text']}" if cur else "Starting"
+        elif key in ("core", "report"):
+            seeds = ((self.cfg_json().get("study") or {}).get("eval_seeds")) or [1, 2, 3, 4, 5]
+            grid, pools = self.grid(self.study, EVAL_A, seeds), self.pools(self.study, seeds)
+            def cnt(conds):
+                v = [grid[f"{c}|{s}"]["status"] for c in conds for s in seeds]
+                return sum(x == "done" for x in v), len(v)
+            a, g, m = cnt(NON_LLM), cnt(GPT_CONDS), cnt([MATCHED])
+            b = (sum(v["status"] == "done" for v in pools.values()), len(pools))
+            rounds = sum(grid[f"{c}|{s}"]["rounds"] for c in GPT_CONDS for s in seeds)
+            parts = [("Exp. A without LLM", a, f"{a[0]} of {a[1]} runs"), ("Exp. A with GPT", g, f"{g[0]} of {g[1]} runs · {rounds} of {g[1] * 3} GPT rounds"),
+                     ("Exp. B pools", b, f"{b[0]} of {b[1]} pools"), ("Equal-compute AdamW", m, f"{m[0]} of {m[1]} runs")]
+            out["items"] = [{"label": lab, "state": "done" if d == t else "running" if d or lab == "Exp. A without LLM" else "waiting",
+                             "frac": d / t if t else 0, "text": txt} for lab, (d, t), txt in parts]
+            out["fraction"] = (a[0] + g[0] * 3 + b[0] + m[0]) / (a[1] + g[1] * 3 + b[1] + m[1])
+            cur = None
+            for c in NON_LLM + GPT_CONDS + [MATCHED]:
+                for s in seeds:
+                    if grid[f"{c}|{s}"]["status"] == "running":
+                        cur = (c, s, self._run_prog(self.runs / self.study / c / f"seed_{s}", 2000))
+            out["now"] = (f"{COND_LABEL.get(cur[0], cur[0])}, seed {cur[1]}: update {cur[2]['step']:,} of 2,000") if cur else "Working (see the console)"
+            if cur and cur[2]["rate"]:
+                out["eta_current_s"] = (2000 - cur[2]["step"]) * cur[2]["rate"]
+            out["cadence"] = "a progress point every 50 updates; GPT rounds take 10–20 min each"
+            newest = max(newest, _newest(self.runs / self.study))
+        elif key == "check":
+            base = self.runs / self.preview_study() / "editor_check"
+            dirs = sorted((d for d in base.glob("seed_*/step_*") if d.is_dir() and _mtime(d) >= job["started"] - 5), key=_newest)
+            if not dirs:
+                out.update(now="Getting ready: checking the editor image and login, preparing the checkpoint", fraction=0.03)
+            else:
+                d = dirs[-1]
+                evs = []
+                for line in (d / "live.jsonl").read_text().splitlines() if (d / "live.jsonl").exists() else []:
+                    try:
+                        evs.append(json.loads(line))
+                    except ValueError:
+                        pass
+                tools = [e for e in evs if e.get("kind") == "tool"]
+                subs = sum(1 for e in tools if e.get("tool") == "submit_candidate" and not e.get("is_error"))
+                start = next((e for e in evs if e.get("kind") == "round_start"), {})
+                total_insp = (start.get("budgets") or {}).get("inspection_calls_left") or 20
+                left = next((e.get("budget_after", {}).get("inspection_calls_left") for e in reversed(tools) if e.get("budget_after")), total_insp)
+                ended = any(e.get("kind") == "round_end" for e in evs)
+                if (d / "summary.json").exists():
+                    out.update(fraction=1.0, now="Finished")
+                elif ended:
+                    out.update(fraction=0.8, now=f"The editor finished with {subs} candidate{'s' if subs != 1 else ''}; judging them (each trains 50 updates)")
+                else:
+                    prog = max((total_insp - (left or 0)) / total_insp, subs / 3)
+                    out.update(fraction=0.08 + 0.7 * prog, now=f"GPT is working: {len(tools)} tool calls, {total_insp - (left or 0)} of {total_insp} inspections used, {subs} of 3 candidates submitted")
+                out["round_id"] = os.path.relpath(d, self.runs)
+                out["items"] = [{"label": "Editor round", "state": "done" if ended else "running" if evs else "waiting", "frac": 1.0 if ended else min(1.0, len(tools) / 25),
+                                 "text": f"{len(tools)} tool calls · {subs} candidates"},
+                                {"label": "Selection", "state": "done" if (d / "summary.json").exists() else "running" if ended else "waiting",
+                                 "frac": 1.0 if (d / "summary.json").exists() else 0.0, "text": "judging the candidates" if ended else "after the editor"}]
+                newest = max(newest, _newest(d))
+            out["cadence"] = "live: every tool call and message shows up as it happens (Editor rounds tab)"
+        elif key == "tests":
+            pcts = re.findall(r"\[\s*(\d+)%\]", tail)
+            if pcts:
+                out["fraction"] = int(pcts[-1]) / 100
+            out["now"] = "Running the test suite"
+        elif key == "image":
+            steps = re.findall(r"\[\s*(\d+)/(\d+)\]", tail)
+            if steps:
+                x, y = map(int, steps[-1])
+                out["fraction"] = x / y
+                out["now"] = f"Building the image: step {x} of {y}"
+            else:
+                out["now"] = "Building the image"
+        else:
+            out["now"] = {"share": "Sharing results with the team: copying, committing plan/ and pushing",
+                          "update": "Getting the team's latest: pulling and loading shared results",
+                          "freeze": "Freezing the protocol: fingerprinting config, prompt, tools, code, data and image",
+                          "test_eval": "Evaluating every finished run on the test split"}.get(key, job["title"])
+        out["updated"] = newest or None
+        if newest and job["status"] == "running" and now - newest > 900 and key not in ("tests", "image", "freeze"):
+            out["stale"] = now - newest
+        return out
+
     # ------------------------------------------------------------------------------------------ everything
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -541,7 +739,9 @@ class Plan:
             seeds = (cfg.get("study") or {}).get("eval_seeds") or [1, 2, 3, 4, 5]
             frozen = self.protocol_path.exists()
             prog = self.progress()
-            running = self.jobs.running()
+            running_all = self.jobs.running()
+            running = [j for j in running_all if not self.spec.get(j["key"], {}).get("light")]
+            light_running = [j for j in running_all if self.spec.get(j["key"], {}).get("light")]
             run_key = running[0]["key"] if running else None
             git = self.git_info()
             lr = self.lr_data()
@@ -571,7 +771,9 @@ class Plan:
             put("commit", "done" if git["available"] and n_unc == 0 else "attention" if git["available"] else "todo",
                 "All code is committed" if n_unc == 0 else f"{n_unc} code file{'s' if n_unc != 1 else ''} not committed yet")
             put("lr", "running" if run_key == "lr" else "done" if lr["tested"] else "ready",
-                "3.2e-3 tested: " + ((lr.get("decision") or {}).get("recommendation") or "see the chart") if lr["tested"]
+                ("3.2e-3 tested: a tie with 1.6e-3 within noise (see the seed-by-seed comparison)"
+                 if ((lr.get("decision") or {}).get("noise_check") or {}).get("tie_within_noise")
+                 else "3.2e-3 tested: " + ((lr.get("decision") or {}).get("recommendation") or "see the chart")) if lr["tested"]
                 else "Not run yet: 1.6e-3 is still the largest rate tested")
             img, login = docker.get("image_state"), docker.get("login")
             gpt_done = check.get("found") and check.get("finished") and check.get("stop") == "done"
@@ -623,10 +825,19 @@ class Plan:
                     "replication": repl,
                     "core": {"grid": core, "pools": pools, "report": core_rep, "conds": EVAL_A, "seeds": seeds, "pool_names": POOLS},
                     "freeze": freeze, "test": test, "config": {"lr": (cfg.get("optim") or {}).get("lr"), "editor": cfg.get("editor") or {}},
-                    "jobs": list(reversed(self.jobs.jobs[-30:])), "running": running,
+                    "jobs": list(reversed(self.jobs.jobs[-30:])), "running": running, "light_running": light_running,
+                    "live": self.live(running[0]) if running else None, "sync": self.sync_info(),
                     "commands": {k: {"title": v["title"], "command": " ".join(f'{a}="{b}"' for a, b in v.get("env", {}).items() if a == "STAGES")
                                      + (" " if v.get("env") else "") + " ".join(v["argv"])} for k, v in self.spec.items()},
                     "terminal": sys.platform == "darwin"}
+
+    def sync_info(self) -> dict[str, Any]:
+        from .share import pending
+
+        shared = self.root / "plan" / "results"
+        last = (self._git("log", "-1", "--format=%h%x1f%an%x1f%cr%x1f%ct", "--", "plan/results") or "").strip().split("\x1f")
+        return {"pending": len(pending(self.runs, shared)), "has_shared": shared.exists(),
+                "last": dict(zip(("hash", "author", "when", "ts"), last)) if len(last) == 4 else None}
 
     def open_terminal(self, action: str) -> None:
         cmds = {"login": 'STAGES="login" bash scripts/prepare_freeze.sh', "commit": "git status"}

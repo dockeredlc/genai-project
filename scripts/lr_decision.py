@@ -54,6 +54,22 @@ def main() -> int:
     out["paired_candidate_minus_current"] = paired
     print(f"\n{CANDIDATE:g} - {CURRENT:g}, final selection NLL per seed: " + ", ".join(f"{d:+.4f}" for d in paired)
           + f"  ({better}/{len(paired)} seeds better at {CANDIDATE:g})")
+    # Noise check (reported next to the rule, never replacing it): is the mean paired difference larger than its noise?
+    sd_of = lambda lr: next((r["sd"] for r in table if abs(r["lr"] - lr) < 1e-12), float("nan"))  # noqa: E731
+    fin = [d for d in paired if math.isfinite(d)]
+    if len(fin) > 1:
+        mean_d = sum(fin) / len(fin)
+        se = (sum((d - mean_d) ** 2 for d in fin) / (len(fin) - 1)) ** 0.5 / math.sqrt(len(fin))
+        tie = abs(mean_d) < 2 * se
+        out["noise_check"] = {"mean_difference": mean_d, "standard_error": se, "tie_within_noise": tie,
+                              "seed_sd_candidate": sd_of(CANDIDATE), "seed_sd_current": sd_of(CURRENT)}
+        print(f"noise check: mean difference {mean_d:+.4f} nats, standard error {se:.4f}: "
+              + ("a tie within noise" if tie else "larger than the noise")
+              + f"; spread across seeds (sd) {sd_of(CANDIDATE):.4f} at {CANDIDATE:g} vs {sd_of(CURRENT):.4f} at {CURRENT:g}")
+        if tie:
+            out["noise_note"] = (f"The rule's pick differs from {CURRENT:g} by less than the noise; keeping {CURRENT:g} is defensible "
+                                 "if the team records why (the protocol notes).")
+            print("note: " + out["noise_note"])
     if best["lr"] == CURRENT:
         out["recommendation"] = f"keep lr {CURRENT:g}: it beats {CANDIDATE:g}, so the best rate is now inside the grid."
     elif best["lr"] == CANDIDATE:

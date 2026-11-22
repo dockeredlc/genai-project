@@ -108,6 +108,27 @@ reach. It has two tabs:
 Only a fixed list of commands can be started from the page, one at a time. The core runs and the test-set
 evaluation stay locked until the protocol is frozen.
 
+**Seeing each other's results.** `runs/` is not in git, because checkpoints are hundreds of MB. Instead:
+
+- **Share results** (top of the Plan sidebar) copies the small result files into `plan/results/`: reports,
+  metrics, summaries and editor-round transcripts, never checkpoints. It then commits only `plan/` under your git
+  name and pushes. By hand: `bash scripts/share_results.sh`.
+- **Get latest** runs `git pull --ff-only` and loads `plan/results/` into your `runs/`. Results produced on your
+  machine are never overwritten. By hand: `bash scripts/update_from_team.sh`. The UI also loads shared results
+  when it starts.
+
+First time on a teammate's machine:
+
+```bash
+git clone https://github.com/dockeredlc/genai-project.git && cd genai-project   # or: git pull
+uv sync                       # creates .venv (Python >= 3.10)
+.venv/bin/tawsp ui            # Windows: .venv\Scripts\tawsp ui   -> opens http://127.0.0.1:8765/
+```
+
+Viewing, deciding and sharing work everywhere. The run buttons need bash (macOS, Linux, or Git Bash/WSL on
+Windows) plus the WikiText data, and the GPT steps need Docker. The heavy runs happen on one machine and are
+shared from there.
+
 ## Install
 
 ```bash

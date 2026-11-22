@@ -399,7 +399,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "the plan is only available when the UI runs from the repository"}, 404)
             if path == "/api/job":
                 key = str(body.get("step") or "")
-                if key in ("freeze", "test_eval") and body.get("confirm") is not True:
+                if key in ("freeze", "test_eval", "share") and body.get("confirm") is not True:
                     raise ValueError("this step needs an explicit confirmation")
                 if key == "freeze" and plan.protocol_path.exists():
                     raise PermissionError("the protocol is already frozen")
@@ -453,6 +453,12 @@ def serve(runs_root: str | Path, config_path: str | Path, protocol_path: str | P
         from .plan import Plan
 
         plan = Plan(root, Path(runs_root), Path(config_path), Path(protocol_path))
+        from .share import import_
+
+        if (root / "plan" / "results").exists():
+            n = len(import_(Path(runs_root).resolve(), root / "plan" / "results"))
+            if n:
+                print(f"loaded {n} shared result file(s) from plan/results/ into {runs_root}/", flush=True)
     handler = type("H", (Handler,), {"state": state, "plan": plan})
     httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     url = f"http://127.0.0.1:{httpd.server_address[1]}/"
