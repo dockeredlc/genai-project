@@ -186,7 +186,7 @@ class Jobs:
             self.dir.mkdir(parents=True, exist_ok=True)
             log = self.dir / f"{jid}.log"
             script = " ".join(shlex.quote(a) for a in argv) + f'; code=$?; echo; echo "{EXIT_MARK}$code"; exit $code'
-            env = {**os.environ, **env_add, "PYTHONUNBUFFERED": "1"}
+            env = {**os.environ, **env_add, "PYTHONUNBUFFERED": "1", "TAWSP_UI": "1"}
             with open(log, "wb") as f:
                 f.write(f"[ui] {sp['title']}\n[ui] $ {shown}\n[ui] started {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n".encode())
                 f.flush()
@@ -442,22 +442,50 @@ class Plan:
                 "running_dirs": running, "current": (self.cfg_json().get("optim") or {}).get("lr"),
                 "candidate": LR_CANDIDATE, "baseline": LR_CURRENT}
 
+    def _check_round(self, d: Path) -> dict[str, Any]:
+        """One live editor round, in the terms step 3 explains: what the editor did and how each suggestion did."""
+        s = _rj(d / "summary.json") or {}
+        w = _rj(d / "workspace_log.json") or {}
+        rnd = s.get("round") or {}
+        cost = s.get("proposal_cost") or {}
+        cands = rnd.get("candidates") or []
+        noop = next((c for c in cands if c.get("patch_id") == "noop"), None)
+        attempts = w.get("attempts") or []
+        why = {a.get("candidate_index"): a.get("rationale") for a in attempts if a.get("valid")}
+
+        def gap(c: dict[str, Any], key: str) -> float | None:
+            a, b = (noop or {}).get(key), c.get(key)
+            return a - b if _finite(a) and _finite(b) else None  # positive = lower loss than making no edit
+
+        sugg = []
+        for c in cands:
+            if c is noop:
+                continue
+            m = re.search(r"-c(\d+)$", str(c.get("patch_id") or ""))
+            sugg.append({"n": len(sugg) + 1, "why": why.get(int(m.group(1))) if m else None, "matrices": len(c.get("matrices") or []),
+                         "now": gap(c, "sel_nll_u0"), "after": gap(c, "sel_nll_uh"), "kept": bool(c.get("selected")),
+                         "excluded": bool(c.get("excluded"))})
+        drop = (noop["sel_nll_u0"] - noop["sel_nll_uh"]) if noop and _finite(noop.get("sel_nll_u0")) and _finite(noop.get("sel_nll_uh")) else None
+        return {"finished": bool(s), "round_id": os.path.relpath(d, self.runs), "when": d.stat().st_mtime,
+                "backend": s.get("backend"), "model": s.get("model"), "effort": s.get("effort"), "stop": s.get("editor_stop"),
+                "accepted": s.get("accepted_edit"), "wall_seconds": s.get("wall_seconds"),
+                "editor_seconds": cost.get("editor_wall_seconds"), "horizon": rnd.get("horizon"),
+                "looks": cost.get("inspection_calls_used"), "tests": cost.get("probe_batches_used"),
+                "tries": cost.get("attempts_used"), "suggestions": sugg,
+                "broken": [str(a.get("error") or "")[:300] for a in attempts if not a.get("valid")],
+                "noop_drop": drop, "finish_note": w.get("finish_note"),
+                "submissions_mode": (((_rj(d / "config.json") or {}).get("config") or {}).get("editor") or {}).get("submissions", "optional"),
+                "input_tokens": prompt_tokens(cost, s.get("backend")) if cost else None, "output_tokens": cost.get("output_tokens"),
+                "cached_tokens": int(cost.get("cache_read_tokens") or 0) + int(cost.get("cache_write_tokens") or 0),
+                "calls": s.get("workspace_calls"), "candidates": rnd.get("n_candidates")}
+
     def check_data(self) -> dict[str, Any]:
         base = self.runs / self.preview_study() / "editor_check"
         dirs = sorted((d for d in base.glob("seed_*/step_*") if d.is_dir()), key=_newest)
         if not dirs:
             return {"found": False}
-        d = dirs[-1]
-        s = _rj(d / "summary.json") or {}
-        rid = os.path.relpath(d, self.runs)
-        rnd = s.get("round") or {}
-        cost = s.get("proposal_cost") or {}
-        prompt_in = prompt_tokens(cost, s.get("backend"))
-        return {"found": True, "finished": bool(s), "round_id": rid, "backend": s.get("backend"), "model": s.get("model"),
-                "effort": s.get("effort"), "stop": s.get("editor_stop"), "accepted": s.get("accepted_edit"),
-                "wall_seconds": s.get("wall_seconds"), "input_tokens": prompt_in if cost else None, "output_tokens": cost.get("output_tokens"),
-                "cached_tokens": int(cost.get("cache_read_tokens") or 0) + int(cost.get("cache_write_tokens") or 0),
-                "calls": s.get("workspace_calls"), "candidates": rnd.get("n_candidates"), "n_checks": len(dirs)}
+        rounds = [self._check_round(d) for d in dirs[-12:]]
+        return {"found": True, **rounds[-1], "n_checks": len(dirs), "history": rounds[::-1]}
 
     def grid(self, study: str, conds: list[str], seeds: list[int]) -> dict[str, Any]:
         root = self.runs / study

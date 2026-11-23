@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from .editor.live import mmss, say
+from .editor.live import cond_name, mmss, say
 from .accounting import Ledger
 from .config import CONDITIONS, Config, condition_horizon
 from .data import Corpus, prepare_corpus
@@ -184,6 +184,7 @@ def run_policy(
     write_json(run_dir / "env.json", {**env_info(dev), "data_fingerprint": corpus.manifest.get("fingerprint")})
 
     t_start = time.time() - (float(resume["wall_seconds"]) if resume else 0.0)
+    t_proc, start_step = time.time(), [None]  # for the time-left estimate in the progress lines
     metrics_path = run_dir / "metrics.jsonl"
     n_rows = 0
 
@@ -204,9 +205,14 @@ def run_policy(
         }
         append_jsonl(metrics_path, row)
         n_rows += 1
+        if start_step[0] is None:
+            start_step[0] = trainer.step
         if verbose:  # progress for the log (the UI console shows it); stdout only, never part of a result
-            print(f"[{condition} s{seed}] update {trainer.step}/{T} ({phase}): selection loss {sel['nll']:.4f} "
-                  f"(perplexity {math.exp(min(sel['nll'], 50)):.1f}), {row['wall_seconds']:.0f}s elapsed", flush=True)
+            done_now = trainer.step - start_step[0]
+            el = time.time() - t_proc
+            left = f", about {mmss(el / done_now * (T - trainer.step))} left" if done_now > 0 and trainer.step < T else ""
+            say(f"{cond_name(condition)} · seed {seed}", f"update {trainer.step:,} of {T:,} · perplexity {math.exp(min(sel['nll'], 50)):.1f} "
+                f"on held-out text (lower is better) · {mmss(row['wall_seconds'])} so far{left}")
         return row
 
     rounds = sorted(r for r in cfg.edit.rounds if 0 < r < T) if proposer is not None else []
@@ -265,7 +271,8 @@ def run_policy(
             )
             pending.pop(0)
             if verbose:
-                print(f"[{condition} s{seed}] round at step {t} (h={horizon}, proposer={proposer.name})", flush=True)
+                say(f"{cond_name(condition)} · seed {seed}", f"editing round {rounds.index(t) + 1} of {len(rounds)} at update {t:,}: "
+                    f"{proposer.name} suggests edits; each is judged " + (f"after {horizon} more updates" if horizon else "right away"))
             rec = run_round(
                 trainer, proposer, cfg, evals, horizon, rounds.index(t), len(rounds), history,
                 archive_dir=run_dir / "rounds" / f"step_{t}", tag=condition,
@@ -316,11 +323,9 @@ def run_policy(
     write_json(run_dir / "summary.json", summary)
     resume_path.unlink(missing_ok=True)
     if verbose:
-        print(
-            f"[{condition} s{seed}] done: audit NLL {final_row['audit_nll']:.4f} (ppl {summary['final']['audit_ppl']:.2f}), "
-            f"accepted {accepted}/{executed}, {summary['wall_seconds']:.0f}s",
-            flush=True,
-        )
+        say(f"{cond_name(condition)} · seed {seed}",
+            f"FINISHED in {mmss(summary['wall_seconds'])} · final perplexity {summary['final']['audit_ppl']:.2f} on the audit text "
+            f"(lower is better)" + (f" · an edit was kept in {accepted} of {executed} rounds" if executed else ""))
     return summary
 
 
@@ -556,7 +561,8 @@ def run_shared(
                 raise
             diverged[i] = str(e)
         if verbose and (T - t) in curves[i]:
-            print(f"[shared {pool} s{seed}] candidate {i} ({kinds[i]}) final audit {curves[i][T - t]['audit']:.4f}", flush=True)
+            say(f"Exp. B · {pool} pool · seed {seed}", f"candidate {i} ({'no edit' if i == 0 else kinds[i]}): final perplexity "
+                f"{math.exp(min(curves[i][T - t]['audit'], 50)):.2f} on the audit text (lower is better)")
 
     noop_c = curves[0]
     cand_rows = []

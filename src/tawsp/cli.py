@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,9 @@ def _cfg(args: argparse.Namespace) -> Config:
 
 
 def _print(obj: Any) -> None:
+    if os.environ.get("TAWSP_UI"):  # started from the app: its pages explain the saved results; no raw dump here
+        print("(detailed results saved; the app's page for this step shows and explains them)", flush=True)
+        return
     print(json.dumps(obj, indent=2, default=str))
 
 

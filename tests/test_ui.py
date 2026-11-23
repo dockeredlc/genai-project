@@ -335,3 +335,44 @@ def test_prompt_tokens_count_claude_cache_but_not_twice_for_codex() -> None:
     assert prompt_tokens(claude, "claude_code") == 34454  # Claude reports cached input apart from input_tokens
     codex = {"input_tokens": 30000, "cache_read_tokens": 24000, "cache_write_tokens": 0}
     assert prompt_tokens(codex, "codex") == 30000  # OpenAI's input_tokens already include the cached part
+
+
+def test_check_data_explains_each_suggestion(tmp_path: Path) -> None:
+    """Step 3's page: each suggestion's gain over no edit (positive = better), the broken try, and the history."""
+    plan = _plan_repo(tmp_path)
+    base = tmp_path / "runs" / "wt2_preview_v2" / "editor_check" / "seed_201"
+    for name, kept_gain in (("step_1000-20261123-120000", None), ("step_1000-20261123-130000", 0.0017)):
+        d = base / name
+        d.mkdir(parents=True)
+        cands = [{"index": 0, "patch_id": "noop", "sel_nll_u0": 5.80, "sel_nll_uh": 5.79, "selected": kept_gain is None}]
+        if kept_gain is not None:
+            cands += [{"index": 1, "patch_id": "llm-s1000-c0", "matrices": ["L0.attn.q"], "sel_nll_u0": 5.7975, "sel_nll_uh": 5.79 - kept_gain, "selected": True},
+                      {"index": 2, "patch_id": "llm-s1000-c1", "matrices": ["L0.attn.k"], "sel_nll_u0": 5.801, "sel_nll_uh": 5.7905, "selected": False}]
+        (d / "summary.json").write_text(json.dumps({
+            "backend": "claude_code", "model": "claude-opus-5-5", "effort": "high", "editor_stop": "done", "wall_seconds": 99.0,
+            "accepted_edit": kept_gain is not None, "round": {"horizon": 50, "n_candidates": len(cands) - 1, "candidates": cands},
+            "proposal_cost": {"editor_wall_seconds": 60.0, "inspection_calls_used": 8, "probe_batches_used": 8, "attempts_used": 3,
+                              "input_tokens": 10, "cache_read_tokens": 1000, "cache_write_tokens": 100, "output_tokens": 50}}))
+        (d / "workspace_log.json").write_text(json.dumps({"attempts": [
+            {"valid": True, "candidate_index": 0, "rationale": "continue the movement"},
+            {"valid": True, "candidate_index": 1, "rationale": "sharpen attention"},
+            {"valid": False, "error": "scale_to_cap must be in (0, 1]"}], "finish_note": None}))
+    c = plan.check_data()
+    assert c["found"] and c["accepted"] and c["n_checks"] == 2 and len(c["history"]) == 2
+    s1, s2 = c["suggestions"]
+    assert s1["kept"] and s1["why"] == "continue the movement" and abs(s1["after"] - 0.0017) < 1e-9 and abs(s1["now"] - 0.0025) < 1e-9
+    assert not s2["kept"] and s2["why"] == "sharpen attention" and s2["after"] < 0  # worse than no edit after 50 updates
+    assert c["broken"] == ["scale_to_cap must be in (0, 1]"] and abs(c["noop_drop"] - 0.01) < 1e-9
+    assert c["input_tokens"] == 1110 and c["history"][1]["suggestions"] == []  # the older round: nothing suggested
+
+
+def test_cli_prints_no_raw_data_in_app_jobs(monkeypatch, capsys) -> None:
+    from tawsp import cli
+
+    monkeypatch.setenv("TAWSP_UI", "1")
+    cli._print({"criterion": "lowest mean", "table": [1, 2]})
+    out = capsys.readouterr().out
+    assert "criterion" not in out and "explains" in out
+    monkeypatch.delenv("TAWSP_UI")
+    cli._print({"criterion": "lowest mean"})
+    assert '"criterion"' in capsys.readouterr().out

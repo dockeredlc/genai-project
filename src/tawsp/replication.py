@@ -80,7 +80,12 @@ def run_replication(
             row = {"completed_steps": trainer.step, "nino_label_step": trainer.step + 1, "val_loss": r["nll"], "val_ppl": r["ppl"], "wall_seconds": time.time() - t0}
             curve.append(row)
             append_jsonl(out / "curve.jsonl", row)
-            print(f"[replication s{seed}] step {trainer.step + 1}: val ppl {r['ppl']:.2f} ({row['wall_seconds']:.0f}s)", flush=True)
+            from .editor.live import mmss, say
+
+            done_n = trainer.step + 1
+            left = f", about {mmss(row['wall_seconds'] / max(1, done_n - (curve[0]['nino_label_step'] - eval_every)) * (total - done_n))} left" if done_n < total else ""
+            say(f"replication · seed {seed}", f"update {done_n:,} of {total:,} · perplexity {r['ppl']:.2f} (goal: {cfg.study.target_ppl} "
+                f"by about 13,500, like the NiNo paper) · {mmss(row['wall_seconds'])} so far{left}")
             if r["ppl"] <= cfg.study.target_ppl and reached is None:
                 reached = trainer.step
                 if stop_at_target:

@@ -18,6 +18,14 @@ from typing import Any
 FILENAME = "live.jsonl"
 _TEXT_MAX = 4000
 NAMES = {"codex": "GPT", "claude_code": "Claude", "claude": "Claude"}
+COND_NAMES = {"adamw": "Plain AdamW", "adamw_matched_tawsp_seconds": "AdamW, equal compute", "immediate_wsp": "Immediate WSP (LLM)",
+              "tawsp": "TA-WSP (LLM)", "random_lookahead": "Random + lookahead", "gradient_lookahead": "Gradient + lookahead",
+              "jump_lookahead": "Jump + lookahead", "jump_immediate": "Jump + immediate", "random_immediate": "Random + immediate",
+              "scripted_lookahead": "Scripted + lookahead", "editor_check": "Live editor check"}
+
+
+def cond_name(c: str) -> str:
+    return COND_NAMES.get(c, c)
 HEARTBEAT_S = 60.0
 
 
