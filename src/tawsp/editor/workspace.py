@@ -428,6 +428,12 @@ class EditorWorkspace:
             self.movement = {n: W - np.asarray(ctx.anchor_weights[n], dtype=np.float64) for n, W in self.weights.items()}
         self._msvd: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self.specs = tool_specs(self.ecfg.read_max_elements, self.ecfg.max_matrices, self.ecfg.max_rank)
+        self.require_all = getattr(self.cfg.editor, "submissions", "optional") == "all"
+        if self.require_all:
+            for sp in self.specs:
+                if sp["name"] == "finish_round":
+                    sp["description"] = ("End this round. Refused while submissions are left: the round ends by itself "
+                                         "with your last submission.")
         self._spec_by_name = {s["name"]: s for s in self.specs}
         self._impl: dict[str, Callable[..., dict[str, Any]]] = {
             "list_matrices": self.list_matrices,
@@ -954,6 +960,9 @@ class EditorWorkspace:
         }
 
     def finish_round(self, note: str | None = None) -> dict[str, Any]:
+        if self.require_all and self.attempts_left > 0:
+            raise ToolError(f"{self.attempts_left} submission(s) left: submit them first. Each candidate is compared "
+                            "against making no edit and kept only if it is better, so a weaker idea costs nothing.")
         self.finished = True
         self.finish_note = (note or "")[:2000]
         return {"ok": True, "candidates": len(self.candidates)}

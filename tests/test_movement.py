@@ -111,6 +111,7 @@ def test_movement_example_options_and_recipe_hash():
     assert other.hash() != base.hash()
     d = base.to_dict()
     d["editor"].pop("movement_example")
+    d["editor"].pop("submissions")
     from tawsp.utils import sha256_json
     from tawsp.config import Config as C
     for dotted in C.NON_RECIPE:

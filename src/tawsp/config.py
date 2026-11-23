@@ -129,6 +129,10 @@ class EditorConfig:
     # The prompt's example edit along the run's own movement (decision 3 before the freeze): "continue" shows an
     # edit that continues the movement, "both" shows continuing and reversing it, "none" shows no movement example.
     movement_example: str = "continue"
+    # Submissions per round (decision before the freeze): "optional" lets the editor submit 0..max_candidates
+    # (the proposal's wording, prompt v2 text); "all" asks for every submission, as the non-LLM proposers always
+    # fill the pool, and finish_round is refused while submissions are left.
+    submissions: str = "optional"
     # USD per million tokens (Claude Opus 5.5 first-party list prices, Nov 2026).
     price_input: float = 4.0
     price_output: float = 20.0
@@ -216,6 +220,8 @@ class Config:
         d = self.to_dict()
         if d.get("editor", {}).get("movement_example") == "continue":  # the default: earlier recipes are unchanged
             d["editor"].pop("movement_example")
+        if d.get("editor", {}).get("submissions") == "optional":  # likewise
+            d["editor"].pop("submissions")
         for dotted in exclude:
             parts = dotted.split(".")
             cur = d

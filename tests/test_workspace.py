@@ -148,3 +148,31 @@ def test_workspace_holds_no_handle_on_trainer_or_heldout_data(ws):
             stack.extend(obj)
         elif hasattr(obj, "__dict__") and not isinstance(obj, (torch.nn.Module, torch.Tensor, np.ndarray)):
             stack.extend(vars(obj).values())
+
+
+def test_submissions_all_refuses_an_early_finish(cfg, trainer):
+    """editor.submissions = "all": finish_round is refused while submissions are left; the last one ends the round."""
+    import copy
+
+    from tawsp.editor.prompts import render_round_brief, render_system_prompt
+
+    c = copy.deepcopy(cfg)
+    c.editor.submissions = "all"
+    ws = EditorWorkspace(RoundContext(trainer, c, trainer.step, 0, 3, 5, [], None, tag="t"))
+    system, brief = render_system_prompt(ws), render_round_brief(ws)
+    assert "Proposing nothing is always acceptable" not in system and "Submit all" in system
+    assert "submit all" in brief
+    assert "Refused while submissions are left" in ws._spec_by_name["finish_round"]["description"]
+    res, err = ws.call("finish_round", {"note": "nothing"})
+    assert err and "submission(s) left" in res["error"] and not ws.done
+    for k in range(c.edit.max_candidates):
+        res, err = ws.call("submit_candidate", {"edits": SPEC, "rationale": f"try {k}"})
+        assert not err, res
+    assert ws.done and len(ws.candidates) == c.edit.max_candidates
+    assert c.hash() != cfg.hash()  # a different recipe
+
+    # the default keeps the v2 text word for word and lets the editor finish with nothing
+    ws2 = EditorWorkspace(RoundContext(trainer, cfg, trainer.step, 0, 3, 5, [], None, tag="t"))
+    assert "Proposing nothing is always acceptable" in render_system_prompt(ws2)
+    res, err = ws2.call("finish_round", {})
+    assert not err and ws2.done

@@ -542,7 +542,8 @@ class Plan:
                 "prompt_version": p.get("prompt_version"), "notes": p.get("notes"),
                 "editor": {k: ed.get(k) for k in ("backend", "model", "effort", "image", "image_id", "codex_version") if k in ed},
                 "lr": ((p.get("config") or {}).get("optim") or {}).get("lr"),
-                "movement_example": ((p.get("config") or {}).get("editor") or {}).get("movement_example", "continue")}
+                "movement_example": ((p.get("config") or {}).get("editor") or {}).get("movement_example", "continue"),
+                "submissions": ((p.get("config") or {}).get("editor") or {}).get("submissions", "optional")}
 
     def test_data(self) -> dict[str, Any] | None:
         t = _rj(self.runs / self.study / "test_results.json")
@@ -565,20 +566,27 @@ class Plan:
             raise ValueError("learning rate must be 1.6e-3 or 3.2e-3")
         if mov not in MOVEMENT_OPTIONS:
             raise ValueError(f"movement example must be one of {MOVEMENT_OPTIONS}")
+        from ..editor.prompts import SUBMISSION_MODES
+
+        sub = body.get("submissions") or (self.cfg_json().get("editor") or {}).get("submissions") or "optional"
+        if sub not in SUBMISSION_MODES:
+            raise ValueError(f"suggestions per round must be one of {SUBMISSION_MODES}")
         from .server import _patch_block
 
         text = self.config_path.read_text()
         text = _patch_block(text, "optim", {"lr": float(lr)})
-        text = _patch_block(text, "editor", {"movement_example": mov})
+        text = _patch_block(text, "editor", {"movement_example": mov, "submissions": sub})
         tmp = self.config_path.with_suffix(".json.tmp")
         tmp.write_text(text)
         tmp.replace(self.config_path)
         ed = self.cfg_json().get("editor") or {}
         who, at = self.who(), time.strftime("%Y-%m-%d %H:%M")
         p = self.progress()
-        p["decisions"] = {"lr": lr, "movement_example": mov, "editor": {k: ed.get(k) for k in ("backend", "model", "effort")},
+        p["decisions"] = {"lr": lr, "movement_example": mov, "submissions": sub,
+                          "editor": {k: ed.get(k) for k in ("backend", "model", "effort")},
                           "note": str(body.get("note") or "")[:2000], "by": who, "at": at}
-        p.setdefault("log", []).append({"at": at, "by": who, "what": f"decisions: lr {lr}, movement example {mov}, editor "
+        p.setdefault("log", []).append({"at": at, "by": who, "what": f"decisions: lr {lr}, movement example {mov}, "
+                                        f"suggestions {'always all' if sub == 'all' else 'optional'}, editor "
                                         f"{ed.get('backend')} {ed.get('model')} ({ed.get('effort')})"})
         self._write_progress(p)
         return p
@@ -599,7 +607,8 @@ class Plan:
             return "Frozen from the editor UI."
         ed = d.get("editor") or {}
         return (f"Decisions ({d.get('by')}, {d.get('at')}): lr {d.get('lr')}; editor {ed.get('backend')} {ed.get('model')} "
-                f"at {ed.get('effort')} effort; movement example '{d.get('movement_example')}'. {d.get('note') or ''}").strip()
+                f"at {ed.get('effort')} effort; movement example '{d.get('movement_example')}'; suggestions per round "
+                f"'{d.get('submissions', 'optional')}'. {d.get('note') or ''}").strip()
 
 
     # ------------------------------------------------------------------------------------------ live progress

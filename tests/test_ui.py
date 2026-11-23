@@ -151,6 +151,12 @@ def test_plan_decisions_and_manual_steps(tmp_path: Path) -> None:
     assert '"lr": 3.2e-3' in (tmp_path / "configs" / "wt2_main.json").read_text()  # hand formatting kept
     assert prog["decisions"]["lr"] == "3.2e-3" and prog["decisions"]["editor"]["model"] == "gpt-6.2-sol"
     assert "movement example 'both'" in plan.freeze_notes()
+    assert cfg["editor"]["submissions"] == "optional" and prog["decisions"]["submissions"] == "optional"
+    with pytest.raises(ValueError):
+        plan.save_decisions({"lr": "3.2e-3", "movement_example": "both", "submissions": "some"})
+    prog = plan.save_decisions({"lr": "3.2e-3", "movement_example": "both", "submissions": "all"})
+    cfg = json.loads((tmp_path / "configs" / "wt2_main.json").read_text())
+    assert cfg["editor"]["submissions"] == "all" and "suggestions per round 'all'" in plan.freeze_notes()
     assert plan.set_manual("poster", True)["manual"]["poster"]["done"] is True
     with pytest.raises(ValueError):
         plan.set_manual("lr", True)

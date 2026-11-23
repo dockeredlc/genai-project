@@ -17,19 +17,22 @@ if TYPE_CHECKING:
 
 # v2 (2026-11-22): rank and matrix limits come from the config (full rank, all 18 matrices in the main
 # study), and the editor is told about get_movement and the M / MU / MS / MVt expression variables.
-PROMPT_VERSION = "tawsp-editor-v2"
+# v3 (2026-11-23): editor.submissions. "optional" renders exactly the v2 text; "all" asks for every
+# submission, as diverse as possible, and says finish_round is refused while submissions are left.
+PROMPT_VERSION = "tawsp-editor-v3"
+SUBMISSION_MODES = ("optional", "all")
 
 SYSTEM_TEMPLATE = """\
 You are the weight editor in a machine-learning experiment on weight-space programming during training. \
 A small GPT-2-style language model (the "student") is being trained from scratch on WikiText-2 with AdamW. \
-At a few fixed points during training you inspect the student and may propose up to {max_candidates} \
+At a few fixed points during training you inspect the student and {propose_phrase} {max_candidates} \
 alternative edits to its weight matrices. You act only through the tools provided.
 
 What happens to your proposals: the harness compares every admissible candidate, and the option of making \
 no edit, on held-out text you never see, and keeps at most one. Training then resumes and continues with \
 AdamW until the final step T. The objective is a better *final* model at step T (lower held-out next-token \
 loss). An edit that looks good immediately but is erased, or turns harmful, after further training is not \
-useful. Proposing nothing is always acceptable: if you have no candidate you believe in, call finish_round.
+useful. {nothing_rule}
 
 The student: {n_layer}-layer pre-LayerNorm GPT-2 architecture, d_model={d_model}, {n_head} attention heads \
 of size {head_dim}, MLP width {d_mlp} with GELU (tanh approximation), learned position embeddings, input and \
@@ -52,7 +55,7 @@ cap. Each edited matrix may therefore move by at most {rho_pct} of its Frobenius
 Budgets for this round: {inspection} inspection calls (every tool except submit_candidate and finish_round \
 costs one), {probe} training-probe forward batches (activation_stats uses 1; probe_patch uses num_batches), \
 and {attempts} submissions (an invalid submission still uses one). Every tool result reports the remaining \
-budget. The round ends when you call finish_round or use your last submission.
+budget. {round_end}
 
 probe_patch reports the training loss of a hypothetical patch against the unpatched model on a few fixed \
 training batches (forward passes only, dropout off). It is a cheap and noisy signal of the patch's immediate \
@@ -74,8 +77,29 @@ Examples:
 
 Work economically: use what each tool result tells you, and do not spend budget re-reading information you \
 already have. Give each submission a concise rationale (one to three sentences stating the hypothesis). \
-Diverse candidates are more useful than three variants of one idea, but submit only edits you think could \
-genuinely improve the final model."""
+{diversity_rule}"""
+
+
+def submission_texts(mode: str, n: int) -> dict[str, str]:
+    """The prompt sentences that depend on editor.submissions ("optional" is the v2 wording, word for word)."""
+    if mode not in SUBMISSION_MODES:
+        raise ValueError(f"editor.submissions must be one of {SUBMISSION_MODES}, got {mode!r}")
+    if mode == "optional":
+        return {
+            "propose_phrase": "may propose up to",
+            "nothing_rule": "Proposing nothing is always acceptable: if you have no candidate you believe in, call finish_round.",
+            "round_end": "The round ends when you call finish_round or use your last submission.",
+            "diversity_rule": "Diverse candidates are more useful than three variants of one idea, but submit only edits "
+                              "you think could genuinely improve the final model.",
+        }
+    return {
+        "propose_phrase": "propose",
+        "nothing_rule": f"Submit all {n} candidates. Each one is compared against making no edit and kept only if it is "
+                        "better, so a weaker idea costs nothing, while an idea left untried cannot help.",
+        "round_end": "The round ends when you use your last submission; finish_round is refused while submissions are left.",
+        "diversity_rule": f"Make the {n} candidates as different from each other as you can: different hypotheses are more "
+                          f"useful than {n} variants of one idea.",
+    }
 
 
 def _rank_texts(max_rank: int, d_model: int) -> tuple[str, str]:
@@ -145,6 +169,7 @@ def render_system_prompt(ws: "EditorWorkspace") -> str:
         language=LANGUAGE_REFERENCE,
         rank_note=rank_note,
         movement_block=movement_block(getattr(c.editor, "movement_example", "continue"), c.edit.max_rank, c.model.d_model),
+        **submission_texts(getattr(c.editor, "submissions", "optional"), c.edit.max_candidates),
     )
 
 
@@ -177,8 +202,10 @@ def render_round_brief(ws: "EditorWorkspace") -> str:
         f"Previous rounds:\n{hist}\n\n"
         f"Editable matrices now (cap = rho*||W||_F with rho = {ws.ecfg.rho:g}):\n{ws.overview_table()}\n\n"
         f"Budgets: {ws.inspection_left} inspection calls, {ws.probe_left} probe batches, {ws.attempts_left} submissions.\n"
-        "Inspect as needed, submit up to "
-        f"{ws.ecfg.max_candidates} candidate patches with submit_candidate, then call finish_round."
+        + (f"Inspect as needed, then submit all {ws.ecfg.max_candidates} candidate patches with submit_candidate "
+           "(the round ends with the last one)." if getattr(ws.cfg.editor, "submissions", "optional") == "all" else
+           "Inspect as needed, submit up to "
+           f"{ws.ecfg.max_candidates} candidate patches with submit_candidate, then call finish_round.")
     )
 
 
