@@ -340,7 +340,10 @@ class State:
             for e in evs:
                 if e.get("kind") == "usage":
                     u = e.get("usage") or {}
-                    i, o = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
+                    # Claude reports cache writes/reads apart from input_tokens; OpenAI counts them inside it
+                    i = int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0) \
+                        + int(u.get("cache_read_input_tokens") or 0)
+                    o = int(u.get("output_tokens") or 0)
                     totals["input_tokens"] += i
                     totals["output_tokens"] += o
                     totals["cached_tokens"] += int(u.get("cached_input_tokens") or u.get("cache_read_tokens")

@@ -80,6 +80,13 @@ def _newest(d: Path) -> float:
     return best
 
 
+def prompt_tokens(cost: dict[str, Any], backend: str | None) -> int:
+    """All input tokens of a round. Claude reports cache writes and reads apart from input_tokens; OpenAI (Codex)
+    counts cached input inside input_tokens already."""
+    n = int(cost.get("input_tokens") or 0) + int(cost.get("cache_write_tokens") or 0)
+    return n if backend == "codex" else n + int(cost.get("cache_read_tokens") or 0)
+
+
 def _finite(x: Any) -> bool:
     return isinstance(x, (int, float)) and math.isfinite(x)
 
@@ -267,7 +274,7 @@ class Plan:
             "tests": {"title": "Test suite", "argv": stage("tests"), "env": env("tests")},
             "lr": {"title": "Learning-rate check (3.2e-3)", "argv": stage("lr"), "env": env("lr")},
             "image": {"title": "Build the GPT editor image", "argv": stage("image"), "env": env("image")},
-            "check": {"title": "First live GPT round", "argv": stage("check"), "env": env("check")},
+            "check": {"title": "First live editor round", "argv": stage("check"), "env": env("check")},
             "preview": {"title": "Preview without the LLM", "argv": stage("preview"), "env": env("preview")},
             "replicate": {"title": "Replication, seeds 1 and 2", "argv": stage("replicate"), "env": env("replicate")},
             "freeze": {"title": "Freeze the protocol", "argv": stage("freeze"), "env": env("freeze")},
@@ -445,9 +452,11 @@ class Plan:
         rid = os.path.relpath(d, self.runs)
         rnd = s.get("round") or {}
         cost = s.get("proposal_cost") or {}
+        prompt_in = prompt_tokens(cost, s.get("backend"))
         return {"found": True, "finished": bool(s), "round_id": rid, "backend": s.get("backend"), "model": s.get("model"),
                 "effort": s.get("effort"), "stop": s.get("editor_stop"), "accepted": s.get("accepted_edit"),
-                "wall_seconds": s.get("wall_seconds"), "input_tokens": cost.get("input_tokens"), "output_tokens": cost.get("output_tokens"),
+                "wall_seconds": s.get("wall_seconds"), "input_tokens": prompt_in if cost else None, "output_tokens": cost.get("output_tokens"),
+                "cached_tokens": int(cost.get("cache_read_tokens") or 0) + int(cost.get("cache_write_tokens") or 0),
                 "calls": s.get("workspace_calls"), "candidates": rnd.get("n_candidates"), "n_checks": len(dirs)}
 
     def grid(self, study: str, conds: list[str], seeds: list[int]) -> dict[str, Any]:

@@ -320,3 +320,12 @@ def test_shutdown_endpoint_stops_the_server(tmp_path: Path) -> None:
         assert not th.is_alive()
     finally:
         httpd.server_close()
+
+
+def test_prompt_tokens_count_claude_cache_but_not_twice_for_codex() -> None:
+    from tawsp.ui.plan import prompt_tokens
+
+    claude = {"input_tokens": 8, "cache_write_tokens": 10036, "cache_read_tokens": 24410, "output_tokens": 1623}
+    assert prompt_tokens(claude, "claude_code") == 34454  # Claude reports cached input apart from input_tokens
+    codex = {"input_tokens": 30000, "cache_read_tokens": 24000, "cache_write_tokens": 0}
+    assert prompt_tokens(codex, "codex") == 30000  # OpenAI's input_tokens already include the cached part
