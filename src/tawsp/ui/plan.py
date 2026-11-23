@@ -875,7 +875,7 @@ class Plan:
             put("commit", "done" if git["available"] and n_unc == 0 else "attention" if git["available"] else "todo",
                 "All code is committed" if n_unc == 0 else f"{n_unc} code file{'s' if n_unc != 1 else ''} not committed yet")
             put("lr", "running" if run_key == "lr" else "done" if lr["tested"] else "ready",
-                ("3.2e-3 tested: a tie with 1.6e-3 within noise (see the seed-by-seed comparison)"
+                ("3.2e-3 tested: a tie with 1.6e-3 within noise, so keeping 1.6e-3 is the safer choice"
                  if ((lr.get("decision") or {}).get("noise_check") or {}).get("tie_within_noise")
                  else "3.2e-3 tested: " + ((lr.get("decision") or {}).get("recommendation") or "see the chart")) if lr["tested"]
                 else "Not run yet: 1.6e-3 is still the largest rate tested")
