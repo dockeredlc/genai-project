@@ -108,6 +108,7 @@ class ClaudeCodeEditor:
             binary, "-p", brief,
             "--system-prompt", system_text,
             "--tools", "",
+            "--disable-slash-commands",  # the user's own skills and plugin commands stay out of the session
             "--mcp-config", str(mcp_path), "--strict-mcp-config",
             "--allowedTools", *[f"mcp__{SERVER}__{n}" for n in tool_names],
             "--model", self.ecfg.model,

@@ -9,12 +9,80 @@ training or selection reads it, a write failure never stops a round, and the arc
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 FILENAME = "live.jsonl"
 _TEXT_MAX = 4000
+NAMES = {"codex": "GPT", "claude_code": "Claude", "claude": "Claude"}
+HEARTBEAT_S = 60.0
+
+
+def say(tag: str, msg: str) -> None:
+    """One readable progress line on stdout (the UI console and runs/logs/ui_jobs/*.log show it live).
+    Set TAWSP_QUIET=1 to silence."""
+    if os.environ.get("TAWSP_QUIET"):
+        return
+    print(f"{time.strftime('%H:%M:%S')} [{tag}] {msg}", flush=True)
+
+
+def mmss(seconds: float) -> str:
+    s = int(max(0, seconds))
+    return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
+
+
+def _short(s: Any, n: int) -> str:
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def plural(n: Any, word: str, many: str | None = None) -> str:
+    return f"{n} {word if n == 1 else (many or word + 's')}"
+
+
+def _budget_text(b: dict[str, Any] | None) -> str:
+    if not b:
+        return ""
+    return (f"left: {plural(b.get('inspection_calls_left'), 'look')}, "
+            f"{plural(b.get('probe_batches_left'), 'test batch', 'test batches')}, "
+            f"{plural(b.get('submissions_left'), 'suggestion')}")
+
+
+def readable(kind: str, data: dict[str, Any], who: str = "editor") -> str | None:
+    """The console line for a live event (None: nothing worth printing)."""
+    if kind == "round_start":
+        b = data.get("budgets") or {}
+        model = f" {data.get('model')} ({data.get('effort')})" if data.get("model") else ""
+        return (f"round {int(data.get('round_index') or 0) + 1}/{data.get('rounds_total')} at update {data.get('step')} "
+                f"of {data.get('total_steps')}, seed {data.get('seed')} · editor: {who}{model} · budget: "
+                f"{b.get('inspection_calls_left')} looks, {b.get('probe_batches_left')} test batches, "
+                f"{b.get('submissions_left')} suggestions")
+    if kind == "tool":
+        return data.get("line") or f"tool {data.get('tool')}"
+    if kind == "message":
+        return f"{who} says: {_short(data.get('text'), 600)}"
+    if kind == "reasoning":
+        return f"{who} is thinking: {_short(data.get('text'), 300)}"
+    if kind == "usage":
+        u = data.get("usage") or {}
+        cached = int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+        tot_in = int(u.get("input_tokens") or 0) + cached
+        cached = cached or int(u.get("cached_input_tokens") or 0)
+        return f"tokens: {tot_in:,} in ({cached:,} cached), {int(u.get('output_tokens') or 0):,} out"
+    if kind == "limits":
+        return f"plan usage reported: {_short(json.dumps(data.get('limits'), default=str), 300)}"
+    if kind == "editor_error":
+        return f"ERROR from {who}: {_short(data.get('text'), 600)}"
+    if kind == "round_end":
+        if data.get("stop") == "error":
+            return f"editor round FAILED after {mmss(data.get('wall_seconds') or 0)}: {_short(data.get('error'), 600)}"
+        n = data.get("candidates")
+        return (f"editor finished ({data.get('stop')}) after {mmss(data.get('wall_seconds') or 0)} with "
+                f"{n} suggestion{'' if n == 1 else 's'}; next: each one is judged against making no edit")
+    return None
 
 
 def _clip(s: Any, n: int = _TEXT_MAX) -> str:
@@ -23,11 +91,41 @@ def _clip(s: Any, n: int = _TEXT_MAX) -> str:
 
 
 class LiveLog:
-    def __init__(self, path: str | Path | None):
+    """Writes live.jsonl for the UI and prints each event as a readable console line. While the editor works
+    without producing events (long thinking), a heartbeat line appears every minute."""
+
+    def __init__(self, path: str | Path | None, echo: bool = True):
         self.path = Path(path) if path is not None else None
         self.t0 = time.time()
+        self.echo = echo
+        self.who = "editor"
+        self._last = time.time()
+        self._stop: threading.Event | None = None
+
+    def _print(self, msg: str) -> None:
+        self._last = time.time()
+        if self.echo:
+            say(f"{self.who} {mmss(time.time() - self.t0)}", msg)
+
+    def _heartbeat(self, stop: threading.Event) -> None:
+        while not stop.wait(5):
+            if time.time() - self._last >= HEARTBEAT_S:
+                self._print(f"still working… nothing new for {mmss(time.time() - self._last)} "
+                            f"({self.who} is probably thinking)")
 
     def emit(self, kind: str, **data: Any) -> None:
+        if kind == "round_start":
+            self.t0 = time.time()
+            self.who = NAMES.get(str(data.get("backend")), str(data.get("backend") or "editor"))
+            if self.echo and self._stop is None:
+                self._stop = threading.Event()
+                threading.Thread(target=self._heartbeat, args=(self._stop,), daemon=True).start()
+        line = readable(kind, data, self.who)
+        if line:
+            self._print(line)
+        if kind == "round_end" and self._stop is not None:
+            self._stop.set()
+            self._stop = None
         if self.path is None:
             return
         rec = {"t": round(time.time(), 3), "dt": round(time.time() - self.t0, 3), "kind": kind, **data}
@@ -40,8 +138,13 @@ class LiveLog:
 
     def editor_event(self, ev: dict[str, Any], backend: str) -> None:
         """Forward the readable parts of an editor CLI event (Codex `exec --json` or Claude Code stream-json)."""
-        if self.path is None or not isinstance(ev, dict):
+        if not isinstance(ev, dict):
             return
+        if ev.get("type") == "system" and ev.get("subtype") == "init":
+            tools = ev.get("tools") or []
+            self._print(f"session started: model {ev.get('model')}, {len(tools)} tools "
+                        f"({'only our workspace tools' if all(str(t).startswith('mcp__wsp__') for t in tools) else 'UNEXPECTED: ' + ', '.join(map(str, tools))}), "
+                        f"MCP servers: {', '.join(str(m.get('name')) for m in ev.get('mcp_servers') or [] if isinstance(m, dict))}")
         for kind, data in summarize_event(ev, backend):
             self.emit(kind, **data)
 

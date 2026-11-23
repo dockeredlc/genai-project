@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from .editor.live import mmss, say
 from .accounting import Ledger
 from .config import CONDITIONS, Config, condition_horizon
 from .data import Corpus, prepare_corpus
@@ -636,10 +637,12 @@ def run_editor_check(
     snap = run_dir_for(cfg, "adamw", seed, out_root) / "snapshots" / f"step_{t}.pt"
     if snap.exists():
         trainer.load(snap)
+        say("train", f"loaded the saved model at update {t} for seed {seed}")
     else:
-        print(f"[editor-check] training AdamW seed {seed} to step {t} (no snapshot at {snap})", flush=True)
-        trainer.run_steps(t)
+        say("train", f"no saved model at update {t} for seed {seed}: training it now with AdamW ({t} updates)")
+        trainer.run_steps(t, on_step=_progress("train", t))
     anchor_step = previous_round_step(cfg, t)
+    say("train", f"getting the weights at update {anchor_step} (the previous round), for the movement tools")
     anchor_w = adamw_weights_at(cfg, corpus, dev, seed, anchor_step, out_root)
     out = study_root(cfg, out_root) / "editor_check" / f"seed_{seed}" / f"step_{t}-{time.strftime('%Y%m%d-%H%M%S')}"
     out.mkdir(parents=True, exist_ok=True)
@@ -647,6 +650,8 @@ def run_editor_check(
     r_idx = rounds.index(t) if t in rounds else 0
     proposer = make_proposer("llm", cfg, seed=seed, condition="editor_check")
     assert proposer is not None
+    say("check", f"starting the live round: {cfg.editor.backend} {cfg.editor.model} ({cfg.editor.effort}) edits seed {seed} at update {t}"
+                 + ("; afterwards each suggestion is judged" if select else ""))
     write_json(out / "config.json", {"seed": seed, "step": t, "select": select, "config_hash": cfg.hash(), "config": cfg.to_dict()})
     t0 = time.time()
     summary: dict[str, Any] = {"seed": seed, "step": t, "anchor_step": anchor_step, "backend": cfg.editor.backend,
@@ -677,7 +682,27 @@ def run_editor_check(
         })
     summary["wall_seconds"] = time.time() - t0
     write_json(out / "summary.json", summary)
+    say("check", f"done in {mmss(summary['wall_seconds'])}: editor stopped with '{summary.get('editor_stop')}'"
+                 + (f", edit kept: {'yes' if summary.get('accepted_edit') else 'no'}" if select else "")
+                 + f" · files: {out}")
     return summary
+
+
+def _progress(tag: str, total: int, every: int = 100) -> Any:
+    """on_step callback printing training progress (update, loss, speed, time left)."""
+    t0, start = time.time(), [None]
+
+    def cb(tr: Trainer) -> None:
+        if start[0] is None:
+            start[0] = tr.step - 1
+        done = tr.step - start[0]
+        if done % every and done != total:
+            return
+        el = time.time() - t0
+        loss = tr.train_log[-1]["loss"] if getattr(tr, "train_log", None) else float("nan")
+        left = el / done * (total - done) if done else 0
+        say(tag, f"update {done}/{total} · training loss {loss:.3f} · {done / max(el, 1e-9):.1f} updates/s · about {mmss(left)} left")
+    return cb
 
 
 # ----------------------------------------------------------------------------- compute-matched AdamW

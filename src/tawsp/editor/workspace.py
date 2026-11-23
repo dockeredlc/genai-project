@@ -23,6 +23,8 @@ nothing it does can touch the trainer.
 
 from __future__ import annotations
 
+import json
+
 import copy
 import math
 import time
@@ -339,6 +341,43 @@ class RoundInfo:
 # ----------------------------------------------------------------------------- workspace
 
 
+def _tool_line(name: str, args: Any, result: dict[str, Any], is_error: bool) -> str:
+    """A plain-language console line for one workspace tool call."""
+    from .live import _budget_text, _short, plural
+
+    a = args if isinstance(args, dict) else {}
+    budget = _budget_text(result.get("budget"))
+    if is_error:
+        return f"{name} → error: {_short(result.get('error'), 300)} · {budget}"
+    if name == "probe_patch":
+        mats = [str(e.get("matrix")) for e in a.get("edits") or [] if isinstance(e, dict)]
+        shown = ", ".join(mats[:4]) + (f" +{len(mats) - 4} more" if len(mats) > 4 else "")
+        d = result.get("mean_delta")
+        verdict = "" if not isinstance(d, (int, float)) else (
+            " (about the same)" if abs(d) < 5e-5 else " (better)" if d < 0 else " (worse)")
+        head = f"tests a change to {plural(len(mats), 'matrix', 'matrices')} [{shown}]"
+        return (f"{head} on {plural(a.get('num_batches', 1), 'training batch', 'training batches')} → "
+                f"training loss {d:+.4f}{verdict} · {budget}" if isinstance(d, (int, float)) else f"{head} · {budget}")
+    if name == "submit_candidate":
+        k = result.get("accepted_as_candidate")
+        n = len(a.get("edits") or [])
+        return f"SUGGESTION #{(k or 0) + 1} submitted ({plural(n, 'matrix', 'matrices')}): {_short(a.get('rationale'), 400)} · {budget}"
+    if name == "finish_round":
+        return f"finishes the round: {_short(a.get('note'), 400) or '(no note)'}"
+    target = a.get("matrix") or a.get("name")
+    what = {
+        "get_training_diagnostics": "looks at the training curve and optimizer settings",
+        "list_matrices": "lists the 18 editable matrices",
+        "get_movement": f"looks at how {target or 'every matrix'} moved since the last round",
+        "matrix_stats": f"looks at statistics of {target or 'a matrix'}",
+        "read_matrix": f"reads the weights of {target or 'a matrix'}",
+        "get_singular_vectors": f"looks at the main directions of {target or 'a matrix'}",
+        "activation_stats": f"looks at activations on training batch {a.get('batch_index', 0)}",
+        "read_training_examples": "reads some training text",
+    }.get(name, f"{name}({_short(json.dumps(a, default=str), 120)})")
+    return f"{what} · {budget}"
+
+
 class EditorWorkspace:
     live: Any = None  # optional LiveLog (editor UI side channel); set by the proposer
 
@@ -453,7 +492,7 @@ class EditorWorkspace:
             }
         )
         if self.live is not None:
-            self.live.emit("tool", **self.calls[-1])
+            self.live.emit("tool", **self.calls[-1], line=_tool_line(name, args, result, is_error))
         return result, is_error
 
     def calls_summary(self) -> dict[str, int]:

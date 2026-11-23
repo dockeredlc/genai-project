@@ -18,6 +18,7 @@ from the same pool, and audit-set NLL at u=0 and u=h, which gives G(0) and G(h).
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 from typing import Any
 
@@ -113,6 +114,16 @@ def run_round(
         candidates.append(p)
     if archive_dir is not None:
         save_patches(archive_dir / "proposals", candidates[1:])
+    from .editor.live import mmss, say
+
+    def label(i: int) -> str:
+        return "no edit" if i == 0 else f"suggestion {i} ({candidates[i].source})"
+
+    for r in rejected:
+        say("judge", f"{r['patch_id']} not judged: {r['reason']}")
+    say("judge", f"update {t}: judging {len(candidates) - 1} suggestion(s) against making no edit"
+                 + (f"; each gets {horizon} more training updates, then its held-out loss is measured" if horizon else ""))
+    t_judge = time.time()
 
     results: list[dict[str, Any]] = []
     blocks_u0: dict[int, dict[str, Any]] = {}
@@ -138,6 +149,9 @@ def run_round(
             ev0 = evaluate(trainer.model, evals["selection"], bs, dev, ledger, cat0, per_block=True)
             blocks_u0[i] = ev0
             res["sel_nll_u0"] = ev0["nll"]
+            rel = "" if i == 0 or "sel_nll_u0" not in results[0] else f" ({ev0['nll'] - results[0]['sel_nll_u0']:+.4f} vs no edit)"
+            say("judge", f"{label(i)}: held-out loss right away {ev0['nll']:.4f}{rel}"
+                         + (f"; training {horizon} updates…" if horizon else ""))
             if ecfg.record_candidate_audit:
                 res["audit_nll_u0"] = evaluate(trainer.model, evals["audit"], bs, dev, ledger, "candidate_audit_eval")["nll"]
             if horizon > 0:
@@ -158,6 +172,8 @@ def run_round(
                 if ecfg.record_candidate_audit:
                     res["audit_nll_uh"] = evaluate(trainer.model, evals["audit"], bs, dev, ledger, "candidate_audit_eval")["nll"]
                 res["criterion"] = res["sel_nll_uh"]
+                rel = "" if i == 0 or "sel_nll_uh" not in results[0] else f" ({evh['nll'] - results[0]['sel_nll_uh']:+.4f} vs no edit)"
+                say("judge", f"{label(i)}: held-out loss after {horizon} updates {evh['nll']:.4f}{rel}")
             else:
                 res["criterion"] = res["sel_nll_u0"]
                 blocks_crit[i] = ev0
@@ -170,6 +186,7 @@ def run_round(
                 raise
             res["excluded"] = True
             res["diverged"] = str(e)
+            say("judge", f"{label(i)}: training diverged, excluded ({e})")
         results.append(res)
 
     valid = [r for r in results if not r.get("excluded")]
@@ -181,6 +198,11 @@ def run_round(
     best_pos = select_index([r["criterion"] for r in valid], ecfg.tie_margin, eligible)
     winner_idx = valid[best_pos]["index"]
     winner = candidates[winner_idx]
+    if winner_idx == 0:
+        say("judge", f"KEPT: no edit (no suggestion beat it{' by a clear margin' if ecfg.tie_z > 0 else ''}) · judging took {mmss(time.time() - t_judge)}")
+    else:
+        gain = results[0]["criterion"] - valid[best_pos]["criterion"]
+        say("judge", f"KEPT: {label(winner_idx)}, {gain:.4f} lower held-out loss than no edit · judging took {mmss(time.time() - t_judge)}")
     # counterfactual: what immediate selection would choose from the same pool (diagnostic)
     sig0, elig0 = _significance([blocks_u0[r["index"]] for r in valid], ecfg.tie_z, ecfg.tie_margin)
     for r, st in zip(valid, sig0):
