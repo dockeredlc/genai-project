@@ -938,11 +938,33 @@ class Plan:
                     "replication": repl,
                     "core": {"grid": core, "pools": pools, "report": core_rep, "conds": EVAL_A, "seeds": seeds, "pool_names": POOLS},
                     "freeze": freeze, "test": test, "config": {"lr": (cfg.get("optim") or {}).get("lr"), "editor": cfg.get("editor") or {}},
+                    "recipe": self.recipe(),
                     "jobs": list(reversed(self.jobs.jobs[-30:])), "running": running, "light_running": light_running,
                     "live": self.live(running[0]) if running else None, "sync": self.sync_info(),
                     "commands": {k: {"title": v["title"], "command": " ".join(f'{a}="{b}"' for a, b in v.get("env", {}).items() if a == "STAGES")
                                      + (" " if v.get("env") else "") + " ".join(v["argv"])} for k, v in self.spec.items()},
                     "terminal": sys.platform == "darwin"}
+
+    def recipe(self) -> dict[str, Any]:
+        """The settings the runs use (defaults filled in), for the plain-words summary on the Start here page."""
+        from ..config import Config
+
+        try:
+            key = self.config_path.stat().st_mtime
+            if getattr(self, "_recipe_cache", (None,))[0] == key:
+                return self._recipe_cache[1]
+            c = Config.load(str(self.config_path), [])
+        except Exception:  # noqa: BLE001 - the page simply leaves the summary out
+            return {}
+        e, t, ed = c.edit, c.train, c.editor
+        out = {"lr": c.optim.lr, "total_steps": t.total_steps, "rounds": [r for r in e.rounds if 0 < r < t.total_steps],
+               "horizon": e.horizon, "rho": e.rho, "max_rank": e.max_rank, "max_matrices": e.max_matrices,
+               "max_candidates": e.max_candidates, "inspection_budget": e.inspection_budget, "probe_budget": e.probe_budget,
+               "tie_z": e.tie_z, "d_model": c.model.d_model, "eval_seeds": list(c.study.eval_seeds),
+               "editor": {"backend": ed.backend, "model": ed.model, "effort": ed.effort,
+                          "submissions": getattr(ed, "submissions", "optional"), "movement_example": getattr(ed, "movement_example", "continue")}}
+        self._recipe_cache = (key, out)
+        return out
 
     def config_view(self) -> dict[str, Any]:
         """The study recipe as it stands: effective values (with defaults), fingerprint, freeze match, git state."""
