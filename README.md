@@ -91,8 +91,12 @@ Before freezing, the team decides `editor.model` and `editor.effort` in `configs
 
 ### The team UI: plan, runs and editor rounds
 
-From the repository root run `.venv/bin/tawsp ui`. It opens `http://127.0.0.1:8765/`, which only this machine can
-reach. It has two tabs:
+On a Mac, open the **TA-WSP** app (Spotlight, Launchpad or the Dock). It starts the UI server and shows the page in
+its own window; Quit (Cmd-Q) stops the server. Jobs started from the page keep running after Quit and reappear when
+you open the app again. Install it once with `bash scripts/make_app.sh --dock`, and again if the project folder
+moves. After "Get latest" brings new server code, the page offers a **Restart** button. Elsewhere, run
+`.venv/bin/tawsp ui` from the repository root. Either way the page is `http://127.0.0.1:8765/`, which only this
+machine can reach. It has two tabs:
 
 - **Plan.** The 14 remaining steps, from the commit to the final report. For each step it explains what happens,
   why we do it and how to read the result. It shows its status, which comes from the files on disk, and charts its
@@ -122,7 +126,8 @@ First time on a teammate's machine:
 ```bash
 git clone https://github.com/dockeredlc/genai-project.git && cd genai-project   # or: git pull
 uv sync                       # creates .venv (Python >= 3.10)
-.venv/bin/tawsp ui            # Windows: .venv\Scripts\tawsp ui   -> opens http://127.0.0.1:8765/
+bash scripts/make_app.sh --dock --open   # Mac: installs the TA-WSP app in ~/Applications and the Dock
+.venv/bin/tawsp ui            # other systems (Windows: .venv\Scripts\tawsp ui) -> opens http://127.0.0.1:8765/
 ```
 
 Viewing, deciding and sharing work everywhere. The run buttons need bash (macOS, Linux, or Git Bash/WSL on

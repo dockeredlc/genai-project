@@ -114,6 +114,16 @@ class Jobs:
             return True
         return True
 
+    @staticmethod
+    def _reap(pid: int) -> int | None:
+        """Exit code of a finished child started before this server re-executed itself (Popen no longer knows it,
+        so it would stay a zombie and look alive). None if it still runs or is not our child."""
+        try:
+            done, status = os.waitpid(pid, os.WNOHANG)
+        except OSError:
+            return None
+        return os.waitstatus_to_exitcode(status) if done else None
+
     def _exit_from_log(self, job: dict[str, Any]) -> int | None:
         try:
             with open(job["log"], "rb") as f:
@@ -130,7 +140,12 @@ class Jobs:
             if job["status"] != "running":
                 continue
             proc = self.procs.get(job["id"])
-            rc = proc.poll() if proc is not None else (None if self._alive(job["pid"]) else self._exit_from_log(job))
+            if proc is not None:
+                rc = proc.poll()
+            else:
+                rc = self._reap(job["pid"])
+                if rc is None and not self._alive(job["pid"]):
+                    rc = self._exit_from_log(job)
             if proc is None and rc is None and not self._alive(job["pid"]):
                 job.update(status="ended", ended=time.time())  # finished while the UI was down, no exit code
                 changed = True

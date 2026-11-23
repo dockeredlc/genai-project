@@ -290,3 +290,33 @@ def test_editor_check_follows_the_selected_editor(tmp_path: Path) -> None:
     plan.config_path.write_text(text.replace(str(fake), str(tmp_path / "missing")))
     d = plan.docker_check()
     assert d["login"] is False and "not installed" in d["error"]
+
+
+def test_jobs_survive_a_server_restart(tmp_path: Path) -> None:
+    """After the server re-executes itself its jobs are children it no longer has Popen objects for."""
+    plan = _plan_repo(tmp_path, {"slow": {"title": "Slow", "argv": ["bash", "-c", "sleep 0.5; exit 5"]}})
+    job = plan.jobs.start("slow")
+    plan.jobs.procs.clear()  # what a restart (exec) leaves behind
+    plan.jobs.refresh()
+    assert plan.jobs.get(job["id"])["job"]["status"] == "running"
+    done = _wait(plan, job["id"])
+    assert done["status"] == "failed" and done["returncode"] == 5  # reaped, not left as a "running" zombie
+
+
+def test_shutdown_endpoint_stops_the_server(tmp_path: Path) -> None:
+    st = State(tmp_path / "runs", tmp_path / "configs" / "wt2_main.json", tmp_path / "protocol" / "frozen_protocol.json")
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), type("H", (Handler,), {"state": st, "plan": None}))
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/api/shutdown"
+    try:
+        with pytest.raises(urllib.error.HTTPError) as e:  # a page on another site cannot stop it
+            urllib.request.urlopen(urllib.request.Request(url, data=b"{}", headers={"Content-Type": "application/json"}))
+        assert e.value.code == 403
+        req = urllib.request.Request(url, data=b"{}", headers={"Content-Type": "application/json", "X-TAWSP": "1"})
+        with urllib.request.urlopen(req) as r:
+            assert json.load(r) == {"ok": True}
+        th.join(timeout=5)
+        assert not th.is_alive()
+    finally:
+        httpd.server_close()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 import webbrowser
@@ -22,6 +23,18 @@ from ..editor.live import FILENAME as LIVE, summarize_event
 
 HERE = Path(__file__).resolve().parent
 SERVER_STARTED = time.time()
+
+
+def _reexec() -> None:
+    """Replace this process with a fresh server running the code now on disk: same pid, port, cwd and arguments.
+
+    Jobs run in their own sessions and are tracked by pid and log, so they keep running and stay visible."""
+    argv = list(sys.orig_argv[1:]) or list(sys.argv)
+    if "--no-browser" not in argv:
+        argv.append("--no-browser")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(sys.executable, [sys.executable, *argv])
 
 
 def _ui_version() -> dict[str, Any]:
@@ -407,6 +420,14 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}")
             if path == "/api/editor":
                 return self._json(self.state.set_editor(body))
+            if path == "/api/shutdown":  # the app's Quit; jobs run in their own sessions and keep going
+                self._json({"ok": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return None
+            if path == "/api/restart":  # pick up new code (after "Get latest") without a terminal
+                self._json({"ok": True})
+                threading.Timer(0.3, _reexec).start()
+                return None
             plan = self.plan
             if plan is None:
                 return self._json({"error": "the plan is only available when the UI runs from the repository"}, 404)
@@ -432,7 +453,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/terminal":
                 plan.open_terminal(str(body.get("action") or ""))
                 if body.get("action") == "login":
-                    threading.Timer(90, plan.docker_refresh).start()
+                    t = threading.Timer(90, plan.docker_refresh)
+                    t.daemon = True  # never keeps a stopped server alive
+                    t.start()
                 return self._json({"ok": True})
             if path == "/api/open-config":
                 return self._json({"opened_in": plan.open_config()})
@@ -481,7 +504,9 @@ def serve(runs_root: str | Path, config_path: str | Path, protocol_path: str | P
     if plan is None:
         print("note: not started from the repository root, so the plan and its run buttons are off", flush=True)
     if open_browser:
-        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+        t = threading.Timer(0.4, lambda: webbrowser.open(url))
+        t.daemon = True
+        t.start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
