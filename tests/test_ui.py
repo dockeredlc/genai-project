@@ -268,3 +268,25 @@ def test_config_view_reports_fingerprint_and_freeze_match(tmp_path: Path) -> Non
     assert plan.config_view()["matches"] is True
     plan.config_path.write_text(plan.config_path.read_text().replace("1.6e-3", "3.2e-3"))
     assert plan.config_view()["matches"] is False  # changed after the freeze
+
+
+def test_editor_check_follows_the_selected_editor(tmp_path: Path) -> None:
+    """Claude through the user's account: the check reads `claude auth status` (no Docker, no email shown)."""
+    plan = _plan_repo(tmp_path)
+    fake = tmp_path / "fake_claude"
+    fake.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "9.9.9 (Claude Code)"; exit 0; fi\n'
+                    'echo \'{"loggedIn": true, "authMethod": "claude.ai", "email": "someone@example.com", "subscriptionType": "max"}\'\n')
+    fake.chmod(0o755)
+    text = plan.config_path.read_text().replace('"backend": "codex"', f'"backend": "claude_code", "claude_code_bin": "{fake}"')
+    plan.config_path.write_text(text)
+    d = plan.docker_check()
+    assert d["backend"] == "claude_code" and d["login"] is True and d["cli"] == "9.9.9 (Claude Code)"
+    assert d["login_text"] == "Claude account, Max plan" and "example.com" not in json.dumps(d)
+    snap = plan.snapshot()
+    assert snap["steps"]["gpt"]["headline"].startswith("Claude through your account")
+
+    fake.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "9.9.9"; exit 0; fi\necho \'{"loggedIn": false}\'\n')
+    assert plan.docker_check()["login"] is False
+    plan.config_path.write_text(text.replace(str(fake), str(tmp_path / "missing")))
+    d = plan.docker_check()
+    assert d["login"] is False and "not installed" in d["error"]

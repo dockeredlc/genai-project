@@ -15,6 +15,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -27,6 +28,7 @@ EVAL_A = ["adamw", "adamw_matched_tawsp_seconds", "immediate_wsp", "tawsp", "ran
           "jump_lookahead", "jump_immediate"]
 NON_LLM = ["adamw", "random_lookahead", "gradient_lookahead", "jump_lookahead", "jump_immediate"]
 GPT_CONDS = ["immediate_wsp", "tawsp"]
+ED_NAME = {"codex": "GPT", "claude_code": "Claude", "claude": "Claude", "scripted": "scripted"}
 MATCHED = "adamw_matched_tawsp_seconds"
 POOLS = ["llm", "gradient", "jump", "random"]
 PREVIEW_CONDS = ["adamw", "jump_lookahead", "jump_immediate", "gradient_lookahead", "random_lookahead"]
@@ -308,13 +310,24 @@ class Plan:
         self._wake.set()
 
     def docker_check(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"checked_at": time.time(), "docker": False, "image_state": None, "login": None,
-                               "login_text": None, "error": None}
+        """What the selected editor needs before a live round: the Docker image and ChatGPT login for GPT,
+        the Claude Code login for Claude through the user's account, an API key for the Claude API."""
+        out: dict[str, Any] = {"checked_at": time.time(), "backend": None, "docker": False, "image_state": None,
+                               "login": None, "login_text": None, "error": None}
         try:
             from ..config import Config
             from ..editor import codex as cx
 
             cfg = Config.load(str(self.config_path), [])
+            out["backend"] = cfg.editor.backend
+            if cfg.editor.backend == "claude_code":
+                return {**out, **self._claude_code_check(cfg.editor.claude_code_bin)}
+            if cfg.editor.backend == "claude":
+                has_key = bool(os.environ.get("ANTHROPIC_API_KEY"))
+                return {**out, "login": has_key or None,
+                        "login_text": "ANTHROPIC_API_KEY is set" if has_key else "No ANTHROPIC_API_KEY in the shell that started the UI"}
+            if cfg.editor.backend != "codex":
+                return {**out, "login": True, "login_text": "No login needed"}
             out["image"] = cfg.editor.codex_image
             r = subprocess.run([cfg.editor.docker_bin, "version", "--format", "{{.Server.Version}}"],
                                capture_output=True, text=True, timeout=20)
@@ -335,6 +348,31 @@ class Plan:
         except Exception as e:  # noqa: BLE001 - a status check must never break the page
             out["error"] = f"{type(e).__name__}: {e}"[:300]
         return out
+
+    @staticmethod
+    def _claude_code_check(binary: str) -> dict[str, Any]:
+        """Is the Claude Code CLI installed and logged in to a Claude account? Same environment as the rounds
+        (no API key), so this reports the account the rounds will use. The email is never read out."""
+        from ..editor.claude_code import ClaudeCodeEditor
+
+        path = shutil.which(binary) or (binary if Path(binary).exists() else None)
+        if path is None:
+            return {"cli": None, "login": False, "error": f"The Claude Code CLI ('{binary}') is not installed or not on PATH."}
+        env = ClaudeCodeEditor._env()
+        ver = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30, env=env)
+        out: dict[str, Any] = {"cli": ver.stdout.strip() or None}
+        if "CLAUDE_CODE_OAUTH_TOKEN" in os.environ:
+            return {**out, "login": True, "login_text": "long-lived token (CLAUDE_CODE_OAUTH_TOKEN)"}
+        st = subprocess.run([path, "auth", "status"], capture_output=True, text=True, timeout=30, env=env)
+        try:
+            d = json.loads(st.stdout)
+        except ValueError:
+            return {**out, "login": None, "login_text": "login state unknown: the first round will report any problem"}
+        if not d.get("loggedIn"):
+            return {**out, "login": False}
+        plan = str(d.get("subscriptionType") or "").strip()
+        how = "Claude account" if d.get("authMethod") == "claude.ai" else str(d.get("authMethod") or "logged in")
+        return {**out, "login": True, "login_text": f"{how}, {plan.capitalize()} plan" if plan else how}
 
     # ------------------------------------------------------------------------------------------ data per step
     def git_info(self) -> dict[str, Any]:
@@ -652,7 +690,9 @@ class Plan:
             cur = next((it for it in items if it["state"] == "running"), None)
             out["now"] = f"{cur['label']}: {cur['text']}" if cur else "Starting"
         elif key in ("core", "report"):
-            seeds = ((self.cfg_json().get("study") or {}).get("eval_seeds")) or [1, 2, 3, 4, 5]
+            cj = self.cfg_json()
+            seeds = ((cj.get("study") or {}).get("eval_seeds")) or [1, 2, 3, 4, 5]
+            ed = ED_NAME.get((cj.get("editor") or {}).get("backend") or "codex", "LLM")
             grid, pools = self.grid(self.study, EVAL_A, seeds), self.pools(self.study, seeds)
             def cnt(conds):
                 v = [grid[f"{c}|{s}"]["status"] for c in conds for s in seeds]
@@ -660,7 +700,7 @@ class Plan:
             a, g, m = cnt(NON_LLM), cnt(GPT_CONDS), cnt([MATCHED])
             b = (sum(v["status"] == "done" for v in pools.values()), len(pools))
             rounds = sum(grid[f"{c}|{s}"]["rounds"] for c in GPT_CONDS for s in seeds)
-            parts = [("Exp. A without LLM", a, f"{a[0]} of {a[1]} runs"), ("Exp. A with GPT", g, f"{g[0]} of {g[1]} runs · {rounds} of {g[1] * 3} GPT rounds"),
+            parts = [("Exp. A without LLM", a, f"{a[0]} of {a[1]} runs"), (f"Exp. A with {ed}", g, f"{g[0]} of {g[1]} runs · {rounds} of {g[1] * 3} editor rounds"),
                      ("Exp. B pools", b, f"{b[0]} of {b[1]} pools"), ("Equal-compute AdamW", m, f"{m[0]} of {m[1]} runs")]
             out["items"] = [{"label": lab, "state": "done" if d == t else "running" if d or lab == "Exp. A without LLM" else "waiting",
                              "frac": d / t if t else 0, "text": txt} for lab, (d, t), txt in parts]
@@ -673,13 +713,13 @@ class Plan:
             out["now"] = (f"{COND_LABEL.get(cur[0], cur[0])}, seed {cur[1]}: update {cur[2]['step']:,} of 2,000") if cur else "Working (see the console)"
             if cur and cur[2]["rate"]:
                 out["eta_current_s"] = (2000 - cur[2]["step"]) * cur[2]["rate"]
-            out["cadence"] = "a progress point every 50 updates; GPT rounds take 10–20 min each"
+            out["cadence"] = f"a progress point every 50 updates; {ed} rounds take 10–20 min each"
             newest = max(newest, _newest(self.runs / self.study))
         elif key == "check":
             base = self.runs / self.preview_study() / "editor_check"
             dirs = sorted((d for d in base.glob("seed_*/step_*") if d.is_dir() and _mtime(d) >= job["started"] - 5), key=_newest)
             if not dirs:
-                out.update(now="Getting ready: checking the editor image and login, preparing the checkpoint", fraction=0.03)
+                out.update(now="Getting ready: checking the editor and its login, preparing the checkpoint", fraction=0.03)
             else:
                 d = dirs[-1]
                 evs = []
@@ -747,6 +787,9 @@ class Plan:
             lr = self.lr_data()
             check = self.check_data()
             docker = dict(self._docker)
+            if docker.get("checked_at") and not docker.get("pending") and docker.get("backend") != ((cfg.get("editor") or {}).get("backend") or "codex"):
+                self.docker_refresh()  # the editor was switched since the last check: check the new one now
+                docker = {"pending": True}
             prev_grid = self.grid(self.preview_study(), PREVIEW_CONDS, PREVIEW_SEEDS)
             prev_pool = self.pools(self.preview_study(), [201]).get("jump|201", {"status": "todo"})
             prev_rep = self.report(self.preview_study())
@@ -776,11 +819,20 @@ class Plan:
                  else "3.2e-3 tested: " + ((lr.get("decision") or {}).get("recommendation") or "see the chart")) if lr["tested"]
                 else "Not run yet: 1.6e-3 is still the largest rate tested")
             img, login = docker.get("image_state"), docker.get("login")
+            backend = (cfg.get("editor") or {}).get("backend") or "codex"
             gpt_done = check.get("found") and check.get("finished") and check.get("stop") == "done"
-            put("gpt", "running" if run_key in ("image", "check") else "done" if gpt_done else "ready",
-                "Live round finished: " + ("an edit was kept" if check.get("accepted") else "no edit kept") if gpt_done
-                else "Image " + ({"ok": "ready", "stale": "out of date", "missing": "not built"}.get(img or "", "not checked")) + " · "
-                + ("logged in" if login else "not logged in" if login is False else "login not checked"))
+            login_txt = ("logged in" if login else "not logged in" if login is False else "login not checked")
+            if gpt_done:
+                gpt_head = "Live round finished: " + ("an edit was kept" if check.get("accepted") else "no edit kept")
+            elif backend == "codex":
+                gpt_head = "Image " + ({"ok": "ready", "stale": "out of date", "missing": "not built"}.get(img or "", "not checked")) + " · " + login_txt
+            elif backend == "claude_code":
+                gpt_head = "Claude through your account · " + (f"logged in ({docker.get('login_text')})" if login else login_txt)
+            elif backend == "claude":
+                gpt_head = "Claude API · " + ("API key found" if login else "no API key in this shell")
+            else:
+                gpt_head = "Scripted editor: no login needed"
+            put("gpt", "running" if run_key in ("image", "check") else "done" if gpt_done else "ready", gpt_head)
             pdone, ptot = count(prev_grid)
             put("preview", "running" if run_key in ("preview", "preview_report") else "done" if prev_rep and pdone == ptot and prev_pool["status"] == "done" else "ready",
                 f"{pdone} of {ptot} runs, jump pool {'done' if prev_pool['status'] == 'done' else 'not done'}" + (", report ready" if prev_rep else ""),
@@ -805,7 +857,7 @@ class Plan:
                 return "done" if done == tot else "blocked" if blocked else "running" if core_running else "ready"
 
             put("core_a", core_status(a_done, a_tot), f"{a_done} of {a_tot} runs finished", progress=[a_done, a_tot])
-            put("core_gpt", core_status(g_done, g_tot), f"{g_done} of {g_tot} runs, {gpt_rounds} of {g_tot * 3} GPT rounds",
+            put("core_gpt", core_status(g_done, g_tot), f"{g_done} of {g_tot} runs, {gpt_rounds} of {g_tot * 3} editor rounds",
                 progress=[gpt_rounds, g_tot * 3])
             put("core_b", core_status(b_done, b_tot), f"{b_done} of {b_tot} pools finished", progress=[b_done, b_tot])
             rep_fresh = bool(core_rep) and m_done == m_tot
@@ -852,12 +904,11 @@ class Plan:
 
     def open_config(self) -> str:
         """Open the config file in VS Code (or the default text editor) on macOS."""
-        import shutil as _sh
 
         if sys.platform != "darwin":
             raise RuntimeError(f"open {self.config_path} in your editor")
         path = str(self.config_path)
-        if _sh.which("code"):
+        if shutil.which("code"):
             subprocess.run(["code", path], check=False, timeout=20)
             return "VS Code"
         r = subprocess.run(["open", "-a", "Visual Studio Code", path], check=False, timeout=20, capture_output=True)

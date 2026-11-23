@@ -7,9 +7,10 @@
 # Default stages (nothing here touches evaluation seeds 1-5):
 #   tests     unit tests, CPU                                                          (~1 min)
 #   lr        AdamW at lr 3.2e-3 on pilot seeds 101-103, then the lr decision table    (~20 min)
-#   image     build the GPT editor image: Codex CLI 0.171.0 + MCP proxy                (~3 min)
-#   login     ChatGPT device login inside the editor container (interactive, once)
-#   check     one live GPT round on preview seed 201 at t=1000, with lookahead selection (~10-20 min)
+#   image     build the GPT editor image: Codex CLI 0.171.0 + MCP proxy (GPT editor only) (~3 min)
+#   login     log the selected editor in (interactive, once): ChatGPT device login inside the
+#             container for GPT, `claude auth login` for Claude through your Claude account
+#   check     one live editor round on preview seed 201 at t=1000, with lookahead selection (~10-20 min)
 #   preview   Experiment A without the LLM at the main settings on preview seeds 201-202, including the
 #             new jump conditions, and Experiment B with a jump pool on seed 201          (~1.5-2 h)
 # Explicit stages (run only when named):
@@ -25,6 +26,9 @@ PREVIEW=(--config "$C" --set study.name="${PREVIEW_NAME:-wt2_preview_v2}")
 STAGES="${STAGES:-tests lr image login check preview}"
 has() { [[ " $STAGES " == *" $1 "* ]]; }
 mkdir -p runs/logs
+# the editor selected in the config: codex (GPT), claude_code (Claude through your account), claude (API), scripted
+BACKEND=$(.venv/bin/python -c 'import sys; from tawsp.config import Config; print(Config.load(sys.argv[1], []).editor.backend)' "$C")
+CLAUDE_BIN=$(.venv/bin/python -c 'import sys; from tawsp.config import Config; print(Config.load(sys.argv[1], []).editor.claude_code_bin)' "$C")
 
 if has tests; then
   echo "== tests =="
@@ -37,16 +41,31 @@ if has lr; then
   .venv/bin/python scripts/lr_decision.py
 fi
 if has image; then
-  echo "== GPT editor image =="
-  $T codex build --config "$C"
+  if [[ "$BACKEND" == "codex" ]]; then
+    echo "== GPT editor image =="
+    $T codex build --config "$C"
+  else
+    echo "== editor image: skipped (the selected editor is $BACKEND, which runs without Docker) =="
+  fi
 fi
 if has login; then
-  echo "== ChatGPT login inside the editor container (follow the device-code instructions) =="
-  $T codex login --config "$C"
+  case "$BACKEND" in
+    codex)
+      echo "== ChatGPT login inside the editor container (follow the device-code instructions) =="
+      $T codex login --config "$C" ;;
+    claude_code)
+      echo "== Claude login (your Claude account; approve it in the browser window that opens) =="
+      env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN "$CLAUDE_BIN" auth login
+      env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN "$CLAUDE_BIN" auth status --text ;;
+    claude)
+      echo "== Claude API: no login; the rounds read ANTHROPIC_API_KEY from the environment ==" ;;
+    *)
+      echo "== $BACKEND editor: no login needed ==" ;;
+  esac
 fi
 if has check; then
-  echo "== live editor round (preview seed 201, t=1000, with selection) =="
-  $T codex status --config "$C"
+  echo "== live editor round with $BACKEND (preview seed 201, t=1000, with selection) =="
+  if [[ "$BACKEND" == "codex" ]]; then $T codex status --config "$C"; fi
   $T editor-check "${PREVIEW[@]}" --seed "${CHECK_SEED:-201}" --step 1000 --select 2>&1 | tee runs/logs/editor_check.log
 fi
 if has preview; then
@@ -64,8 +83,10 @@ fi
 if has freeze; then
   echo "== freeze =="
   if [[ -e "$P" ]]; then echo "$P already exists: the protocol is frozen" >&2; exit 1; fi
-  $T codex status --config "$C"   # fails unless the image matches docker/codex-editor/ and mcp_proxy.py
-  $T freeze --config "$C" --out "$P" --notes "${NOTES:-Frozen after the lr 3.2e-3 check, the live GPT editor check and the no-LLM preview.}"
+  if [[ "$BACKEND" == "codex" ]]; then
+    $T codex status --config "$C"   # fails unless the image matches docker/codex-editor/ and mcp_proxy.py
+  fi
+  $T freeze --config "$C" --out "$P" --notes "${NOTES:-Frozen after the lr 3.2e-3 check, the live $BACKEND editor check and the no-LLM preview.}"
   echo "frozen: commit $P (and push) before any evaluation run"
 fi
 if has core; then
@@ -73,7 +94,7 @@ if has core; then
   echo "== core: Experiment A, non-LLM conditions (no plan usage) =="
   $T study --config "$C" --protocol "$P" --seeds 1-5 \
     --conditions adamw,jump_lookahead,jump_immediate,gradient_lookahead,random_lookahead 2>&1 | tee -a runs/logs/core_a.log
-  echo "== core: Experiment A, GPT editor conditions =="
+  echo "== core: Experiment A, LLM editor conditions ($BACKEND) =="
   $T study --config "$C" --protocol "$P" --seeds 1-5 --conditions tawsp,immediate_wsp 2>&1 | tee -a runs/logs/core_a.log
   echo "== core: Experiment B (shared checkpoint t=1000), one frozen pool per editor =="
   for pool in jump gradient random llm; do
