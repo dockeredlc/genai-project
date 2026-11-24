@@ -20,6 +20,8 @@
 #   replicate NiNo replication seeds 1 and 2 (skip if Siyuan's runs are imported)        (~3.6 h per seed)
 #   freeze    freeze the protocol (refuses if protocol/frozen_protocol.json exists)
 #   core      Experiments A and B on evaluation seeds 1-5 under the frozen protocol      (days; resumable)
+#   full      core runs, part 2: the same study at full scale (configs/wt103_full.json: WikiText-103,
+#             14,000 updates, lr 2e-4), frozen first in protocol/frozen_protocol_wt103.json   (days; resumable)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 T=".venv/bin/tawsp"
@@ -114,5 +116,27 @@ if has core; then
   echo "== core: compute-matched AdamW, report =="
   $T matched --config "$C" --reference tawsp --seeds 1-5
   $T report --config "$C"
+fi
+if has full; then
+  # Core runs, part 2: the study again at full scale, with its own lock decided before any of its runs.
+  C2="${FULL_CFG:-configs/wt103_full.json}"; P2="protocol/frozen_protocol_wt103.json"
+  [[ -e "$P" ]] || { echo "freeze part 1 first (STAGES=freeze)" >&2; exit 1; }
+  if [[ ! -e "$P2" ]]; then
+    echo "== part 2: freeze its settings before any of its runs =="
+    $T freeze --config "$C2" --out "$P2" --notes "${NOTES:-Core runs part 2 (full scale: WikiText-103, 14,000 updates), settings fixed on Nov 24 before any of its runs; the method is the one frozen in $P.}"
+    git add "$P2" "$C2" && git commit -q -m "Freeze core runs, part 2 (full scale)" -- "$P2" "$C2" && git push -q || echo "(commit and push $P2 by hand)"
+  fi
+  echo "== part 2: Experiment A, non-LLM conditions =="
+  $T study --config "$C2" --protocol "$P2" --seeds 1-5 \
+    --conditions adamw,jump_lookahead,jump_immediate,gradient_lookahead,random_lookahead 2>&1 | tee -a runs/logs/full_a.log
+  echo "== part 2: Experiment A, LLM editor conditions ($BACKEND) =="
+  $T study --config "$C2" --protocol "$P2" --seeds 1-5 --conditions tawsp,immediate_wsp 2>&1 | tee -a runs/logs/full_a.log
+  echo "== part 2: Experiment B (shared checkpoint t=7000), one frozen pool per editor =="
+  for pool in jump gradient random llm; do
+    $T shared --config "$C2" --protocol "$P2" --pool "$pool" --seeds 1-5 2>&1 | tee -a runs/logs/full_b.log
+  done
+  echo "== part 2: compute-matched AdamW, report =="
+  $T matched --config "$C2" --reference tawsp --seeds 1-5
+  $T report --config "$C2"
 fi
 echo "== done: $STAGES =="

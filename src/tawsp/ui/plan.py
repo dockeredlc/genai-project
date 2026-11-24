@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+FULL_STUDY, FULL_CFG, FULL_PROTOCOL = "wt103_full", "configs/wt103_full.json", "protocol/frozen_protocol_wt103.json"  # core runs, part 2
 EVAL_A = ["adamw", "adamw_matched_tawsp_seconds", "immediate_wsp", "tawsp", "random_lookahead", "gradient_lookahead",
           "jump_lookahead", "jump_immediate"]
 NON_LLM = ["adamw", "random_lookahead", "gradient_lookahead", "jump_lookahead", "jump_immediate"]
@@ -281,6 +282,8 @@ class Plan:
             "replicate": {"title": "Replication, seeds 1 and 2", "argv": stage("replicate"), "env": env("replicate")},
             "freeze": {"title": "Freeze the protocol", "argv": stage("freeze"), "env": env("freeze")},
             "core": {"title": "Core experiments (steps 7–10)", "argv": stage("core"), "env": env("core")},
+            "full": {"title": "Core runs, part 2: full scale", "argv": stage("full"), "env": env("full")},
+            "full_report": {"title": "Rebuild the part 2 report", "argv": [tawsp, "report", "--config", FULL_CFG]},
             "report": {"title": "Rebuild the main report", "argv": [tawsp, "report", "--config", cfg]},
             "preview_report": {"title": "Rebuild the preview report",
                                "argv": [tawsp, "report", "--config", cfg, "--set", "study.name=wt2_preview_v2"]},
@@ -786,11 +789,14 @@ class Plan:
             out.update(fraction=sum(fr) / 2, eta_s=eta, items=items, cadence="a progress point every 500 updates (about every 8 min)")
             cur = next((it for it in items if it["state"] == "running"), None)
             out["now"] = f"{cur['label']}: {cur['text']}" if cur else "Starting"
-        elif key in ("core", "report"):
-            cj = self.cfg_json()
+        elif key in ("core", "report", "full", "full_report"):
+            part2 = key in ("full", "full_report")
+            cj = (_rj(self.root / FULL_CFG) or {}) if part2 else self.cfg_json()
+            study = FULL_STUDY if part2 else self.study
+            T = int((cj.get("train") or {}).get("total_steps") or 2000)
             seeds = ((cj.get("study") or {}).get("eval_seeds")) or [1, 2, 3, 4, 5]
             ed = ED_NAME.get((cj.get("editor") or {}).get("backend") or "codex", "LLM")
-            grid, pools = self.grid(self.study, EVAL_A, seeds), self.pools(self.study, seeds)
+            grid, pools = self.grid(study, EVAL_A, seeds), self.pools(study, seeds)
             def cnt(conds):
                 v = [grid[f"{c}|{s}"]["status"] for c in conds for s in seeds]
                 return sum(x == "done" for x in v), len(v)
@@ -806,12 +812,12 @@ class Plan:
             for c in NON_LLM + GPT_CONDS + [MATCHED]:
                 for s in seeds:
                     if grid[f"{c}|{s}"]["status"] == "running":
-                        cur = (c, s, self._run_prog(self.runs / self.study / c / f"seed_{s}", 2000))
-            out["now"] = (f"{COND_LABEL.get(cur[0], cur[0])}, seed {cur[1]}: update {cur[2]['step']:,} of 2,000") if cur else "Working (see the console)"
+                        cur = (c, s, self._run_prog(self.runs / study / c / f"seed_{s}", T))
+            out["now"] = (f"{COND_LABEL.get(cur[0], cur[0])}, seed {cur[1]}: update {cur[2]['step']:,} of {T:,}") if cur else "Working (see the console)"
             if cur and cur[2]["rate"]:
-                out["eta_current_s"] = (2000 - cur[2]["step"]) * cur[2]["rate"]
+                out["eta_current_s"] = (T - cur[2]["step"]) * cur[2]["rate"]
             out["cadence"] = f"a progress point every 50 updates; {ed} rounds take a minute or two each"
-            newest = max(newest, _newest(self.runs / self.study))
+            newest = max(newest, _newest(self.runs / study))
         elif key == "check":
             base = self.runs / self.preview_study() / "editor_check"
             dirs = sorted((d for d in base.glob("seed_*/step_*") if d.is_dir() and _mtime(d) >= job["started"] - 5), key=_newest)
@@ -897,6 +903,8 @@ class Plan:
             core = self.grid(self.study, EVAL_A, seeds)
             pools = self.pools(self.study, seeds)
             core_rep = self.report(self.study)
+            full_grid, full_pools, full_rep = self.grid(FULL_STUDY, EVAL_A, seeds), self.pools(FULL_STUDY, seeds), self.report(FULL_STUDY)
+            full_frozen = (self.root / FULL_PROTOCOL).exists()
             freeze = self.freeze_data()
             test = self.test_data()
 
@@ -968,6 +976,12 @@ class Plan:
             rep_fresh = bool(core_rep) and m_done == m_tot
             put("core_report", "done" if rep_fresh else "blocked" if blocked else "running" if core_running else "ready",
                 f"{m_done} of {m_tot} compute-matched runs" + (", report ready" if core_rep else ""), progress=[m_done, m_tot])
+            f_done, f_tot = count(full_grid)
+            fb_done, fb_tot = count(full_pools)
+            put("full", "running" if run_key in ("full", "full_report") else "done" if full_rep and f_done == f_tot and fb_done == fb_tot
+                else "blocked" if blocked else "ready",
+                (f"{f_done} of {f_tot} runs and {fb_done} of {fb_tot} pools finished" if full_frozen or f_done else "Not started; its settings are locked when it starts"),
+                progress=[f_done + fb_done, f_tot + fb_tot])
             man = prog.get("manual") or {}
             put("analysis", "done" if (man.get("analysis") or {}).get("done") else "ready" if core_rep else "blocked",
                 "Report ready to analyse" if core_rep else "Waits for the core report")
@@ -982,6 +996,8 @@ class Plan:
                                 "llm_grid": llm_grid, "llm_pool": llm_pool, "llm_conds": PREVIEW_LLM_CONDS},
                     "replication": repl,
                     "core": {"grid": core, "pools": pools, "report": core_rep, "conds": EVAL_A, "seeds": seeds, "pool_names": POOLS},
+                    "full": {"grid": full_grid, "pools": full_pools, "report": full_rep, "conds": EVAL_A, "seeds": seeds, "pool_names": POOLS,
+                             "frozen": full_frozen, "total_steps": 14000},
                     "freeze": freeze, "test": test, "config": {"lr": (cfg.get("optim") or {}).get("lr"), "editor": cfg.get("editor") or {}},
                     "recipe": self.recipe(),
                     "jobs": list(reversed(self.jobs.jobs[-30:])), "running": running, "light_running": light_running,
