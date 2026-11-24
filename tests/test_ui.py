@@ -219,7 +219,12 @@ def test_live_progress_for_each_stage(tmp_path: Path) -> None:
     lp = plan.live(job("preview_llm"))  # the editor's part: Experiment B first, then the 4 editor runs
     assert len(lp["items"]) == 5 and lp["now"].startswith("Experiment B") and lp["eta_s"] > 0
     pool = runs / "wt2_preview_v2" / "shared" / "llm" / "seed_201"
-    pool.mkdir(parents=True)
+    (pool / "pool").mkdir(parents=True)
+    (pool / "pool" / "proposals.json").write_text(json.dumps([{}, {}, {}]))
+    ends = "".join(f"05:3{i}:00 [Exp. B · llm pool · seed 201] candidate {i} (no edit): final perplexity 248.00 on the audit text\n"
+                   for i in range(2))
+    lp = plan.live(job("preview_llm", ends))  # Experiment B writes nothing per branch, so the bar counts finished ones in the log
+    assert lp["items"][0]["text"] == "2 of 7 trained to the end" and lp["now"].endswith("2 of 7 done") and 0 < lp["fraction"] < 1
     (pool / "summary.json").write_text("{}")
     metrics(runs / "wt2_preview_v2" / "tawsp" / "seed_201", [0, 500])
     lp = plan.live(job("preview_llm"))

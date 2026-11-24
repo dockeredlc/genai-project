@@ -738,19 +738,29 @@ class Plan:
             progs = [self._run_prog(self.runs / pv / c / f"seed_{s}", 2000) for s, c in runs]
             pool = self.pools(pv, [201]).get("llm|201", {"status": "todo"})
             pool_done = pool["status"] == "done"
-            out["fraction"] = min(1.0, (2 * pool_done + sum(r["step"] / r["total"] for r in progs)) / (2 + len(progs)))
+            # Experiment B writes nothing per branch until it ends, so count the branches the log says are trained to
+            # the end: no edit, each suggestion, and a same-size random edit for each.
+            props = _rj(self.runs / pv / "shared" / "llm" / "seed_201" / "pool" / "proposals.json")
+            n_branch = 1 + 2 * len(props) if isinstance(props, list) and props else 0
+            n_end = min(n_branch, len(re.findall(r"\[Exp\. B · llm pool · seed 201\] candidate \d+ .*?final perplexity", tail)))
+            pool_frac = 1.0 if pool_done else (0.05 + 0.95 * n_end / n_branch if n_branch else 0.0)
+            out["fraction"] = min(1.0, (2 * pool_frac + sum(r["step"] / r["total"] for r in progs)) / (2 + len(progs)))
             done_walls = [r["wall"] for r in progs if r["done"] and r["wall"]]
             per_run = sum(done_walls) / len(done_walls) if done_walls else 660.0  # ~7 min of training + 3 editor rounds
-            out["eta_s"] = (0.0 if pool_done else 1320.0) + sum(1 - r["step"] / r["total"] for r in progs) * per_run
+            out["eta_s"] = (1 - pool_frac) * 1500.0 + sum(1 - r["step"] / r["total"] for r in progs) * per_run
             out["items"] = [{"label": "Exp. B: the editor's edits followed to the end, seed 201",
                              "state": "done" if pool_done else "running" if pool["status"] in ("running", "partial") else "waiting",
-                             "frac": 1.0 if pool_done else 0.0, "text": pool["status"]}]
+                             "frac": pool_frac, "text": "done" if pool_done else f"{n_end} of {n_branch} trained to the end" if n_branch
+                             else "the editor is suggesting edits"}]
             out["items"] += [self._item(f"{COND_LABEL.get(c, c)}, seed {s}", r) for (s, c), r in zip(runs, progs)]
             cur = next(((s, c, r) for (s, c), r in zip(runs, progs) if r["exists"] and not r["done"]), None)
-            out["now"] = ("Experiment B: the editor suggests edits at update 1,000 on seed 201, then each one is trained to the end" if not pool_done
+            out["now"] = (f"Experiment B, seed 201: the editor's {n_branch // 2} suggestions, a same-size random edit for each, and no edit, "
+                          f"each trained from update 1,000 to the end: {n_end} of {n_branch} done" if not pool_done and n_branch
+                          else "Experiment B: the editor suggests edits at update 1,000 on seed 201, then each one is trained to the end" if not pool_done
                           else f"{COND_LABEL.get(cur[1], cur[1])}, seed {cur[0]}: update {cur[2]['step']:,} of 2,000" if cur
                           else "Building the preview report" if all(r["done"] for r in progs) else "Starting the next run")
-            out["cadence"] = "a progress point every 50 updates; the editor's rounds show in the console"
+            out["cadence"] = ("the bar moves each time Experiment B finishes training one edit (every 3–4 minutes)" if not pool_done
+                              else "a progress point every 50 updates; the editor's rounds show in the console")
             newest = max([newest] + [r["updated"] or 0 for r in progs])
         elif key == "replicate":
             items, fr, eta = [], [], 0.0
