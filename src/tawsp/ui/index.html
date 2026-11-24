@@ -520,6 +520,7 @@ details.wrong p { margin:10px 0 0; font-size:15px; line-height:1.62; }
 .explain .xk { font-size:12px; font-weight:800; letter-spacing:.07em; text-transform:uppercase; color: var(--text-3); }
 .explain .xh { font-size:18.5px; font-weight:800; margin-top:5px; line-height:1.4; letter-spacing:-.005em; }
 .explain .xb { font-size:15px; color: var(--text-2); margin-top:7px; line-height:1.65; }
+.explain .xb p { margin:0 0 8px; } .explain .xb p:last-child { margin-bottom:0; }
 .explain .xb b, .explain .xr b { color: var(--text); }
 .explain .xr { margin-top:10px; font-size:14.5px; color: var(--text-2); line-height:1.6; }
 .explain .xr > summary { cursor:pointer; list-style:none; font-weight:750; font-size:14px; color: var(--text-2); }
@@ -1935,10 +1936,46 @@ function resGpt(P) {
   if (perRound) more += `<div class="note-box"><b>Cost:</b> this round used ${fmtN(perRound)} tokens${b === "claude_code" || b === "codex" ? ", which counts against your plan, not a bill" : ""}. The 35 rounds of the core runs would need about <b>${fmtN(35 * perRound)}</b>.${u.limits ? " Your plan’s remaining allowance is at the top right." : ""}</div>`;
   return h + fold(`Earlier rounds, cost and setup`, more + setup);
 }
+/* The preview's story in plain words. fadeStory: how the edits' gain changed as training went on after them (Experiment B;
+   its last point is the end of training). lookStory: whether judging an edit later (lookahead) beat judging it right away. */
+const EDITS_OF = { jump: "jump edits", gradient: "gradient edits", random: "random edits" };
+function fadeStory(expb, P) {
+  const p = ["llm", "jump", "gradient", "random"].find(k => expb && expb[k] && expb[k].G), v = p && expb[p];
+  const us = ((v && v.u) || []).map(Number).sort((a, b) => a - b), g = u => ((v.G || {})[String(u)] || {}).mean;
+  if (!us.length || us.some(u => g(u) == null || !isFinite(g(u)))) return null;
+  const end = us[us.length - 1], last = g(end), peak = Math.max(...us.map(g)), T = (P.recipe || {}).total_steps;
+  const better = x => { const q = pctOf(x); return Math.abs(q) < 0.005 ? "no better at all" : `${Math.abs(q).toFixed(2)}% ${q > 0 ? "better" : "worse"}`; };
+  const when = u => u === 0 ? "right after" : u === end ? `by the end of training (${u.toLocaleString()} updates later)` : `${u.toLocaleString()} updates later`;
+  const path = us.map((u, i) => `${i && i === us.length - 1 ? "and " : ""}${better(g(u))} ${when(u)}`).join(", ");
+  const who = p === "llm" ? `${edName(P)}’s edits` : EDITS_OF[p] || "the edits", at = T > end ? ` applied at update ${(T - end).toLocaleString()}` : "";
+  const seeds = (v.seeds || []).length ? ` on seed${v.seeds.length > 1 ? "s" : ""} ${v.seeds.join(" and ")}` : "";
+  const helped = pctOf(peak) >= 0.005, lasting = helped && last >= 0.5 * peak;
+  const verdict = !helped ? "So these edits didn’t help, even at first." : lasting ? "Most of the gain is still there at the end: these edits survive learning."
+    : pctOf(last) >= 0.005 ? `So most of the gain fades: only ${pctOf(last).toFixed(2)}% is left at the end.` : "So the gain fades: training washes the edit out.";
+  return { helped, lasting, peak: pctOf(peak), text: `${helped ? "The edits do help at first. " : ""}In the extra test${seeds}, ${who}${at} left the model ${path}. ${verdict}` };
+}
+function lookStory(rep, P) {
+  const k = Object.keys(rep.pairwise || {}).find(x => /lookahead_vs_.*immediate$/.test(x)), pw = k && rep.pairwise[k];
+  if (!pw || pw.mean == null || !isFinite(pw.mean)) return null;
+  const [a, b] = k.split("_vs_"), hz = (P.recipe || {}).horizon || 50, same = Math.abs(pctOf(pw.mean)) < 0.005, up = pw.mean > 0 && !same;
+  const n = pw.n || 0, wins = pw.mean > 0 ? pw.n_positive || 0 : n - (pw.n_positive || 0), A = esc(COND[a] || a), B = esc(COND[b] || b);
+  return { up, same, hz, text: `The idea our method bets on is judging an edit ${hz} updates later (lookahead) instead of right away (immediate). `
+    + (same ? `Here it made no difference: ${A} and ${B} finished about the same.`
+      : `Here it ${up ? "helped" : "didn’t pay off"}: ${A} finished ${vsTxt(pw.mean, B)}${n ? ` (${up ? "better" : "worse"} on ${wins} of ${n} seeds)` : ""}.`) };
+}
+/* One line for the Start here page. */
+function previewShort(P) {
+  const rep = P.preview && P.preview.report; if (!rep) return null;
+  const rs = (rep.rows || []).filter(r => r.vs && r.vs.mean != null), clear = rs.filter(r => r.vs.ci95 && r.vs.ci95[0] > 0);
+  const within = Math.max(0.01, rs.reduce((m, r) => Math.max(m, Math.abs(pctOf(r.vs.mean))), 0)), f = fadeStory(rep.experiment_b, P), l = lookStory(rep, P);
+  return [clear.length ? `${clear.map(r => esc(COND[r.condition] || r.condition)).join(", ")} ${clear.length === 1 ? "beats" : "beat"} plain AdamW at the end` : `every method ends within ${within.toFixed(2)}% of plain AdamW`,
+    f ? (!f.helped ? "the edits don’t help even at first" : f.lasting ? "the edits’ gain lasts to the end of training" : `edits help for a while (up to ${f.peak.toFixed(2)}% better) but the gain is gone by the end of training`) : "",
+    l && !l.same ? `judging edits ${l.hz} updates later ${l.up ? "beat" : "didn’t beat"} judging right away` : ""].filter(Boolean).join("; ") + `. Only ${(P.preview.seeds || []).length || 2} practice seeds, so it’s a first look.`;
+}
 function resPreview(P) {
   const pv = P.preview, rep = pv.report || pv.old_report, old = !pv.report && !!pv.old_report;
   let h = pgrid(pv.conds.map(c => ({ key: c, label: COND[c] || c })), pv.seeds, pv.grid);
-  h += `<div class="sub3" style="margin-top:12px"><span class="sic ${pv.pool.status === "done" ? "done" : pv.pool.status === "running" ? "running" : "todo"}">${pv.pool.status === "done" ? I2.ok : ""}</span><div><div class="t">Experiment B, jump pool, seed 201</div><div class="d">${esc(pv.pool.status)}</div></div><span></span></div>`;
+  h += `<div class="sub3" style="margin-top:12px"><span class="sic ${pv.pool.status === "done" ? "done" : pv.pool.status === "running" ? "running" : "todo"}">${pv.pool.status === "done" ? I2.ok : ""}</span><div><div class="t">Extra test: how long jump edits last (seed 201)</div><div class="d">${esc(pv.pool.status)}</div></div><span></span></div>`;
   const PV_READ = ["The squares are the runs: one row per method, one column per practice seed. Green is finished, violet running, empty not started.",
     "<b>Lead over AdamW</b>: above the zero line means the method is ahead of plain training at that moment. Edits happen at the dashed lines; a step up that lasts is what we hope for.",
     "<b>Final result</b>: one row per method. A dot right of the dashed line means it ended better than plain AdamW. The bar is the likely range of the true difference: if it crosses the line, the difference isn’t clear.",
@@ -1951,13 +1988,25 @@ function resPreview(P) {
   const biggest = rs.reduce((m, r) => Math.max(m, Math.abs(pctOf(r.vs.mean))), 0);
   if (old) return explain("wait", "The preview hasn’t run with the current settings yet.", `Press <b>Run</b> above. It will use the settings now in <code>configs/wt2_main.json</code> (<a class="ilink" data-step="guide">in plain words</a> · <a class="ilink" data-step="config">every setting</a>). An earlier preview (Nov 16) used older settings: learning rate 8e-4 and much more limited edits. It found every method about the same as plain AdamW (differences of ${biggest.toFixed(3)}% or less); it is folded below.`, PV_READ)
     + h + fold("Earlier preview (Nov 16, old settings)", oldCharts());
-  h = explain(clear.length ? "good" : "info", clear.length ? `${clear.length} method${clear.length === 1 ? "" : "s"} clearly beat plain AdamW.` : "No method clearly beats plain AdamW in the preview.",
-      `${best ? `Best on average: <b>${esc(COND[best.condition] || best.condition)}</b>, ${vsTxt(best.vs.mean, "plain AdamW")} at the end${best.vs.n ? ` (better on ${best.vs.n_positive} of ${best.vs.n} seeds)` : ""}. ` : ""}With only ${pv.seeds.length} practice seeds, small differences can be chance; the real answer comes from the core runs.`, PV_READ)
+  const n = pv.seeds.length, nEval = ((P.recipe || {}).eval_seeds || []).length || 5, fade = fadeStory(rep.experiment_b, P), look = lookStory(rep, P);
+  const washed = !clear.length && fade && fade.helped && !fade.lasting;
+  const head = clear.length ? `${clear.length} method${clear.length === 1 ? "" : "s"} clearly beat plain AdamW.`
+    : washed ? "Edits help for a while, but by the end of training no method beats plain AdamW." : "No method clearly beats plain AdamW in the preview.";
+  const bestTxt = best ? `<b>${esc(COND[best.condition] || best.condition)}</b>, ${vsTxt(best.vs.mean, "plain AdamW")}${best.vs.n ? ` (better on ${best.vs.n_positive} of ${best.vs.n} seeds)` : ""}` : "";
+  const finalTxt = !best ? "" : clear.length ? `Best on average: ${bestTxt} at the end.`
+    : `By the end of training every method is within ${Math.max(0.01, biggest).toFixed(2)}% of plain AdamW. The best is ${bestTxt}, but that is too small to mean anything with ${n} practice seeds.`;
+  const settle = `It isn’t settled with only ${n} practice seeds; the core runs on ${nEval} seeds will tell.`;
+  const usTxt = clear.length ? `<b>What this means for us:</b> a first sign that edits can leave a lasting gain. ${settle}`
+    : washed ? `<b>What this means for us:</b> so far, the answer to our question “do weight edits survive learning?” looks like no: they help for a while, then training washes them out. That is a real result we can report, not a failure. ${settle}`
+    : fade && fade.lasting ? `<b>What this means for us:</b> the edits’ gain lasts, but it is too small to see at the end with only ${n} seeds. ${settle}`
+    : fade && !fade.helped ? `<b>What this means for us:</b> at these settings the edits don’t help at all, so the core runs will most likely show no effect. ${settle}`
+    : `With only ${n} practice seeds, small differences can be chance; the real answer comes from the core runs.`;
+  const hasB = rep.experiment_b && Object.keys(rep.experiment_b).length;
+  return explain(clear.length ? "good" : "info", head, [finalTxt, fade && fade.text, look && look.text, usTxt].filter(Boolean).map(s => `<p>${s}</p>`).join(""), PV_READ)
     + h + chartCard("Final result compared with AdamW", "Each big dot is the average over the preview seeds; small dots are single seeds. Right of the dashed line means better than AdamW at the end of training.", forestFromReport(rep, repConds))
     + namesKey(["adamw", ...repConds])
-    + fold("More charts: the lead during training, and how long gains last", chartCard("Lead over AdamW during training", "Above zero means ahead of plain AdamW at that point. Edits happen at the dashed lines; a lasting step up after an edit is what we hope to see.", trajChart(rep.trajectories, repConds))
-      + (rep.experiment_b && Object.keys(rep.experiment_b).length ? chartCard("How long an edit’s gain lasts", "The gain of the edits over “no edit” as training continues after the edit. A line that stays above zero means the edits survive learning.", persistChart(rep.experiment_b, Object.keys(rep.experiment_b))) : ""));
-  return h;
+    + (hasB ? chartCard("How long an edit’s gain lasts", "How much better the model is with the edit than without it, as training goes on after the edit. The last point is the end of training. A line that stays above zero means the edits survive learning.", persistChart(rep.experiment_b, Object.keys(rep.experiment_b))) : "")
+    + fold("More: the lead over AdamW during training", chartCard("Lead over AdamW during training", "Above zero means ahead of plain AdamW at that point. Edits happen at the dashed lines; a lasting step up after an edit is what we hope to see.", trajChart(rep.trajectories, repConds)));
 }
 function resReplicate(P) {
   const R = P.replication, cols = ["var(--brand)", "var(--pink)", "var(--cyan)", "var(--amber)"];
@@ -2485,10 +2534,11 @@ function knownItems(P) {
   const items = [], L = P.lr || {}, nc = L.decision && L.decision.noise_check, c = P.check || {}, R = P.replication || { seeds: [] }, ed = NAME[edBackend(P)] || "the editor";
   if (L.tested) items.push(`<b>Learning rate</b> (step 2): ${nc && nc.tie_within_noise ? "1.6e-3 and 3.2e-3 do equally well (the difference is within the noise), so keeping 1.6e-3 is the safer choice." : "3.2e-3 has been tested; step 2 shows how it compares."}`);
   if (c.found && c.finished) { const k = (c.suggestions || []).find(x => x.kept), hz = c.horizon || 50;
-    items.push(`<b>Live ${esc(NAME[c.backend] || c.backend)} round</b> (step 3): the whole pipeline works. ${k ? `In the latest round its suggestion was kept: ${k.after.toFixed(4)} better than no edit${c.noop_drop > 0 ? `, worth about ${Math.max(1, Math.round(k.after / c.noop_drop * hz))} extra training updates` : ""}.` : "In the latest round no suggestion beat making no edit."}`); }
+    items.push(`<b>Live ${esc(NAME[c.backend] || c.backend)} round</b> (step 3): the whole pipeline works. ${k ? `In the latest round its suggestion was kept: ${pctTxt(k.after)} than no edit${c.noop_drop > 0 ? `, worth about ${Math.max(1, Math.round(k.after / c.noop_drop * hz))} extra training updates` : ""}.` : "In the latest round no suggestion beat making no edit."}`); }
+  if (P.preview && !P.preview.report) items.push("<b>Preview</b> (step 4): not run with the current settings yet.");
+  else if (P.preview && P.preview.report) { const s = previewShort(P); if (s) items.push(`<b>Preview</b> (step 4): ${s}`); }
   if (R.seeds.length) { const ok = R.seeds.filter(x => x.best && x.best <= R.target + 1);
     items.push(`<b>Replication</b> (step 5): ${ok.length ? `seed ${ok.map(x => x.seed).join(", ")} reproduces the NiNo paper (perplexity ${R.target} around ${Number(R.nino_steps).toLocaleString()} updates)` : "not at the paper’s target yet"}; ${[1, 2].filter(k => !R.seeds.some(x => x.seed === k)).length ? "seeds 1 and 2 haven’t run yet." : "seeds 1 and 2 have run."}`); }
-  if (P.preview && !P.preview.report) items.push("<b>Preview</b> (step 4): not run with the current settings yet.");
   if (!P.frozen) items.push(`<b>Core runs</b> (steps 7–10): waiting for the decisions and the freeze (step 6). They answer the study’s three questions with ${esc(ed)}.`);
   else if (P.core && P.core.report) items.push("<b>Core results</b>: in step 11, as three plain answers.");
   return items;
