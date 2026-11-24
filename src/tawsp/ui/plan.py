@@ -283,7 +283,8 @@ class Plan:
             "replicate": {"title": "Replication, seeds 1 and 2", "argv": stage("replicate"), "env": env("replicate")},
             "freeze": {"title": "Freeze the protocol", "argv": stage("freeze"), "env": env("freeze")},
             "core": {"title": "Core experiments (steps 7–10)", "argv": stage("core"), "env": env("core")},
-            "full": {"title": "Core runs, part 2: full scale", "argv": stage("full"), "env": env("full")},
+            # later parts run from their own script, so a running part 1 never has its script edited underneath it
+            "full": {"title": "Core runs, part 2: full scale", "argv": ["bash", "scripts/more_runs.sh"], "env": {"STAGES": "full"}},
             "full_report": {"title": "Rebuild the part 2 report", "argv": [tawsp, "report", "--config", FULL_CFG]},
             "report": {"title": "Rebuild the main report", "argv": [tawsp, "report", "--config", cfg]},
             "preview_report": {"title": "Rebuild the preview report",
