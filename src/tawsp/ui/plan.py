@@ -817,6 +817,17 @@ class Plan:
                     if grid[f"{c}|{s}"]["status"] == "running":
                         cur = (c, s, self._run_prog(self.runs / study / c / f"seed_{s}", T))
             out["now"] = (f"{COND_LABEL.get(cur[0], cur[0])}, seed {cur[1]}: update {cur[2]['step']:,} of {T:,}") if cur else "Working (see the console)"
+            bp = next((k for k, v in pools.items() if v["status"] == "running"), None) if cur is None else None
+            if bp:  # Experiment B writes nothing per edit until a pool ends: count the edits the log says are trained to the end
+                pool, bs = bp.split("|")
+                props = _rj(self.runs / study / "shared" / pool / f"seed_{bs}" / "pool" / "proposals.json")
+                n_tot = 1 + 2 * len(props) if isinstance(props, list) and props else 7
+                n_end = min(n_tot, len(re.findall(rf"\[Exp\. B · {pool} pool · seed {bs}\] candidate \d+ ", tail)))
+                pname = ed if pool == "llm" else pool
+                out["now"] = (f"Experiment B, {pname} pool, seed {bs}: {n_end} of {n_tot} edits trained to the end"
+                              if props or pool != "llm" else f"Experiment B, {pname} pool, seed {bs}: {ed} is suggesting edits")
+                out["fraction"] = (a[0] + g[0] * 3 + b[0] + n_end / n_tot + m[0]) / (a[1] + g[1] * 3 + b[1] + m[1])
+                out["items"][2]["text"] += f" · now seed {bs}: {n_end} of {n_tot} edits done"
             if cur and cur[2]["rate"]:
                 out["eta_current_s"] = (T - cur[2]["step"]) * cur[2]["rate"]
             out["cadence"] = f"a progress point every 50 updates; {ed} rounds take a minute or two each"

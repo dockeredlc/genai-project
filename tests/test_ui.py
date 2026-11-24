@@ -390,3 +390,32 @@ def test_cli_prints_no_raw_data_in_app_jobs(monkeypatch, capsys) -> None:
     monkeypatch.delenv("TAWSP_UI")
     cli._print({"criterion": "lowest mean"})
     assert '"criterion"' in capsys.readouterr().out
+
+
+def test_team_live_publishes_to_its_own_branch_and_reads_teammates(tmp_path: Path) -> None:
+    """The live view goes through git only: one snapshot commit on live/<name>, read back by a teammate's app."""
+    import subprocess
+
+    from tawsp.ui.teamlive import TeamLive
+
+    repo, remote = tmp_path / "repo", tmp_path / "remote.git"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for k, v in (("user.name", "Ana Teammate"), ("user.email", "ana@example.com")):
+        subprocess.run(["git", "-C", str(repo), "config", k, v], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(remote)], check=True)
+    plan = _plan_repo(repo)
+    a = TeamLive(plan, start=False)
+    a.publish()
+    assert a.branch == "live/ana-teammate" and a.pushed_at and a.push_error is None
+    heads = subprocess.run(["git", "-C", str(remote), "for-each-ref", "--format=%(refname)"], capture_output=True, text=True).stdout.split()
+    assert heads == ["refs/heads/live/ana-teammate"]  # nothing else is pushed: no main, no history
+    b = TeamLive(plan, start=False)
+    b.who, b.branch = "Bo", "live/bo"
+    b._fetch()
+    assert [o["who"] for o in b.others] == ["Ana Teammate"] and "steps" in b.others[0] and b.fetch_error is None
+    a._fetch()
+    assert a.others == []  # one's own branch is not shown back
+    a.set_sharing(False)
+    assert a.status()["sharing"] is False

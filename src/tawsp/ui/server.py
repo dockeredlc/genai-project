@@ -359,6 +359,7 @@ class State:
 class Handler(BaseHTTPRequestHandler):
     state: State
     plan: Any = None  # ui.plan.Plan, or None when the UI is not started from a repository checkout
+    team: Any = None  # ui.teamlive.TeamLive: the live view shared with the team through git
 
     def log_message(self, *a: Any) -> None:  # quiet
         pass
@@ -398,6 +399,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self.state.round(q.get("id", [""])[0]))
             elif u.path == "/api/plan" and self.plan is not None:
                 self._json(self.plan.snapshot())
+            elif u.path == "/api/team":
+                self._json(self.team.status() if self.team is not None else {"available": False})
             elif u.path == "/api/job" and self.plan is not None:
                 self._json(self.plan.jobs.get(q.get("id", [""])[0]))
             else:
@@ -423,6 +426,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}")
             if path == "/api/editor":
                 return self._json(self.state.set_editor(body))
+            if path == "/api/team" and self.team is not None:  # share this Mac's live status with the team, or stop
+                return self._json(self.team.set_sharing(bool(body.get("share"))))
             if path == "/api/shutdown":  # the app's Quit; jobs run in their own sessions and keep going
                 self._json({"ok": True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -500,7 +505,12 @@ def serve(runs_root: str | Path, config_path: str | Path, protocol_path: str | P
             n = len(import_(Path(runs_root).resolve(), root / "plan" / "results"))
             if n:
                 print(f"loaded {n} shared result file(s) from plan/results/ into {runs_root}/", flush=True)
-    handler = type("H", (Handler,), {"state": state, "plan": plan})
+    team = None
+    if plan is not None:
+        from .teamlive import TeamLive
+
+        team = TeamLive(plan)
+    handler = type("H", (Handler,), {"state": state, "plan": plan, "team": team})
     httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     url = f"http://127.0.0.1:{httpd.server_address[1]}/"
     print(f"TA-WSP UI: {url}  (runs: {state.runs}, config: {state.config_path}; Ctrl-C to stop)", flush=True)
