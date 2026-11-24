@@ -21,7 +21,8 @@
 #   freeze    freeze the protocol (refuses if protocol/frozen_protocol.json exists)
 #   core      Experiments A and B on evaluation seeds 1-5 under the frozen protocol      (days; resumable)
 #   full      core runs, part 2: the same study at full scale (configs/wt103_full.json: WikiText-103,
-#             14,000 updates, lr 2e-4), frozen first in protocol/frozen_protocol_wt103.json   (days; resumable)
+#             14,000 updates, lr 2e-4; seeds 1-3; jump and LLM pools), frozen first in
+#             protocol/frozen_protocol_wt103.json                                         (~1 week; resumable)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 T=".venv/bin/tawsp"
@@ -127,16 +128,16 @@ if has full; then
     git add "$P2" "$C2" && git commit -q -m "Freeze core runs, part 2 (full scale)" -- "$P2" "$C2" && git push -q || echo "(commit and push $P2 by hand)"
   fi
   echo "== part 2: Experiment A, non-LLM conditions =="
-  $T study --config "$C2" --protocol "$P2" --seeds 1-5 \
+  $T study --config "$C2" --protocol "$P2" --seeds 1-3 \
     --conditions adamw,jump_lookahead,jump_immediate,gradient_lookahead,random_lookahead 2>&1 | tee -a runs/logs/full_a.log
   echo "== part 2: Experiment A, LLM editor conditions ($BACKEND) =="
-  $T study --config "$C2" --protocol "$P2" --seeds 1-5 --conditions tawsp,immediate_wsp 2>&1 | tee -a runs/logs/full_a.log
-  echo "== part 2: Experiment B (shared checkpoint t=7000), one frozen pool per editor =="
-  for pool in jump gradient random llm; do
-    $T shared --config "$C2" --protocol "$P2" --pool "$pool" --seeds 1-5 2>&1 | tee -a runs/logs/full_b.log
+  $T study --config "$C2" --protocol "$P2" --seeds 1-3 --conditions tawsp,immediate_wsp 2>&1 | tee -a runs/logs/full_a.log
+  echo "== part 2: Experiment B (shared checkpoint t=7000), the jump and LLM pools =="
+  for pool in jump llm; do
+    $T shared --config "$C2" --protocol "$P2" --pool "$pool" --seeds 1-3 2>&1 | tee -a runs/logs/full_b.log
   done
   echo "== part 2: compute-matched AdamW, report =="
-  $T matched --config "$C2" --reference tawsp --seeds 1-5
+  $T matched --config "$C2" --reference tawsp --seeds 1-3
   $T report --config "$C2"
 fi
 echo "== done: $STAGES =="

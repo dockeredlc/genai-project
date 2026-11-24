@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 FULL_STUDY, FULL_CFG, FULL_PROTOCOL = "wt103_full", "configs/wt103_full.json", "protocol/frozen_protocol_wt103.json"  # core runs, part 2
+FULL_POOLS = ["llm", "jump"]
 EVAL_A = ["adamw", "adamw_matched_tawsp_seconds", "immediate_wsp", "tawsp", "random_lookahead", "gradient_lookahead",
           "jump_lookahead", "jump_immediate"]
 NON_LLM = ["adamw", "random_lookahead", "gradient_lookahead", "jump_lookahead", "jump_immediate"]
@@ -797,6 +798,8 @@ class Plan:
             seeds = ((cj.get("study") or {}).get("eval_seeds")) or [1, 2, 3, 4, 5]
             ed = ED_NAME.get((cj.get("editor") or {}).get("backend") or "codex", "LLM")
             grid, pools = self.grid(study, EVAL_A, seeds), self.pools(study, seeds)
+            if part2:
+                pools = {k: v for k, v in pools.items() if k.split("|")[0] in FULL_POOLS}
             def cnt(conds):
                 v = [grid[f"{c}|{s}"]["status"] for c in conds for s in seeds]
                 return sum(x == "done" for x in v), len(v)
@@ -903,7 +906,9 @@ class Plan:
             core = self.grid(self.study, EVAL_A, seeds)
             pools = self.pools(self.study, seeds)
             core_rep = self.report(self.study)
-            full_grid, full_pools, full_rep = self.grid(FULL_STUDY, EVAL_A, seeds), self.pools(FULL_STUDY, seeds), self.report(FULL_STUDY)
+            full_seeds = ((_rj(self.root / FULL_CFG) or {}).get("study") or {}).get("eval_seeds") or [1, 2, 3]
+            full_grid, full_rep = self.grid(FULL_STUDY, EVAL_A, full_seeds), self.report(FULL_STUDY)
+            full_pools = {k: v for k, v in self.pools(FULL_STUDY, full_seeds).items() if k.split("|")[0] in FULL_POOLS}
             full_frozen = (self.root / FULL_PROTOCOL).exists()
             freeze = self.freeze_data()
             test = self.test_data()
@@ -996,7 +1001,7 @@ class Plan:
                                 "llm_grid": llm_grid, "llm_pool": llm_pool, "llm_conds": PREVIEW_LLM_CONDS},
                     "replication": repl,
                     "core": {"grid": core, "pools": pools, "report": core_rep, "conds": EVAL_A, "seeds": seeds, "pool_names": POOLS},
-                    "full": {"grid": full_grid, "pools": full_pools, "report": full_rep, "conds": EVAL_A, "seeds": seeds, "pool_names": POOLS,
+                    "full": {"grid": full_grid, "pools": full_pools, "report": full_rep, "conds": EVAL_A, "seeds": full_seeds, "pool_names": FULL_POOLS,
                              "frozen": full_frozen, "total_steps": 14000},
                     "freeze": freeze, "test": test, "config": {"lr": (cfg.get("optim") or {}).get("lr"), "editor": cfg.get("editor") or {}},
                     "recipe": self.recipe(),
