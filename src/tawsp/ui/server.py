@@ -64,6 +64,24 @@ SKIP_DIRS = {"snapshots", "proposals", "__pycache__", "data", "cache"}
 LIVE_FRESH_S = 180.0
 
 
+_KEPT: dict[str, tuple[float, bool | None]] = {}
+
+
+def _kept(p: Path) -> bool | None:
+    """Whether a round kept an edit (None: no outcome yet); re-read only when the file changes."""
+    try:
+        m = p.stat().st_mtime
+    except OSError:
+        return None
+    hit = _KEPT.get(str(p))
+    if hit and hit[0] == m:
+        return hit[1]
+    rnd = _read_json(p)
+    kept = bool(rnd.get("accepted_edit")) if isinstance(rnd, dict) else None
+    _KEPT[str(p)] = (m, kept)
+    return kept
+
+
 def _read_json(p: Path) -> Any:
     try:
         return json.loads(p.read_text())
@@ -189,8 +207,9 @@ class State:
         failed = "_failed" in parts
         study = parts[0] if parts else ""
         group = "/".join(p for p in parts[1:] if not p.startswith(("seed_", "step_")) and p not in ("rounds", "_failed"))
+        kept = _kept(d / "round.json")  # the judge's outcome, when there is one: was an edit kept?
         return {"id": rel.as_posix(), "study": study, "group": group or "-", "seed": seed, "step": step,
-                "mtime": mtime, "status": self._status(d, mtime, failed), "backend": self._backend(d)}
+                "mtime": mtime, "status": self._status(d, mtime, failed), "backend": self._backend(d), "kept": kept}
 
     @staticmethod
     def _status(d: Path, mtime: float, failed: bool) -> str:
