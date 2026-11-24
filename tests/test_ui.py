@@ -216,6 +216,15 @@ def test_live_progress_for_each_stage(tmp_path: Path) -> None:
     metrics(runs / "wt2_preview_v2" / "adamw" / "seed_201", [0, 1000])
     pv = plan.live(job("preview"))
     assert len(pv["items"]) == 11 and "AdamW, seed 201" in pv["now"]
+    lp = plan.live(job("preview_llm"))  # the editor's part: Experiment B first, then the 4 editor runs
+    assert len(lp["items"]) == 5 and lp["now"].startswith("Experiment B") and lp["eta_s"] > 0
+    pool = runs / "wt2_preview_v2" / "shared" / "llm" / "seed_201"
+    pool.mkdir(parents=True)
+    (pool / "summary.json").write_text("{}")
+    metrics(runs / "wt2_preview_v2" / "tawsp" / "seed_201", [0, 500])
+    lp = plan.live(job("preview_llm"))
+    assert lp["items"][0]["state"] == "done" and lp["now"] == "TA-WSP, seed 201: update 500 of 2,000"
+    assert plan.snapshot()["preview"]["llm_grid"]["tawsp|201"]["status"] in ("running", "partial")
     rd = runs / "nino_replication" / "seed_1"
     rd.mkdir(parents=True)
     (rd / "curve.jsonl").write_text(json.dumps({"completed_steps": 999, "val_ppl": 650.0, "wall_seconds": 900}) + "\n")

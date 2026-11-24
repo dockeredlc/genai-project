@@ -14,6 +14,9 @@
 #   preview   Experiment A without the LLM at the main settings on preview seeds 201-202, including the
 #             new jump conditions, and Experiment B with a jump pool on seed 201          (~1.5-2 h)
 # Explicit stages (run only when named):
+#   preview_llm  the selected LLM editor on the preview seeds, before the freeze: Experiment B with an LLM pool on
+#             seed 201 (one editor round at t=1000, each edit trained to the end next to a same-size random twin),
+#             then TA-WSP and Immediate WSP on seeds 201-202 (12 editor rounds)            (~1-1.5 h)
 #   replicate NiNo replication seeds 1 and 2 (skip if Siyuan's runs are imported)        (~3.6 h per seed)
 #   freeze    freeze the protocol (refuses if protocol/frozen_protocol.json exists)
 #   core      Experiments A and B on evaluation seeds 1-5 under the frozen protocol      (days; resumable)
@@ -74,6 +77,14 @@ if has preview; then
     --conditions adamw,jump_lookahead,jump_immediate,gradient_lookahead,random_lookahead 2>&1 | tee runs/logs/preview_v2.log
   echo "== preview: Experiment B, jump pool, seed 201 =="
   $T shared "${PREVIEW[@]}" --pool jump --seeds 201 2>&1 | tee -a runs/logs/preview_v2.log
+  $T report "${PREVIEW[@]}"
+fi
+if has preview_llm; then
+  if [[ "$BACKEND" == "codex" ]]; then $T codex status --config "$C"; fi
+  echo "== preview with the $BACKEND editor: Experiment B, LLM pool, seed 201 (one editor round, each edit followed to the end) =="
+  $T shared "${PREVIEW[@]}" --pool llm --seeds 201 2>&1 | tee runs/logs/preview_llm.log
+  echo "== preview with the $BACKEND editor: TA-WSP and Immediate WSP, seeds 201-202 (12 editor rounds) =="
+  $T study "${PREVIEW[@]}" --seeds 201,202 --conditions tawsp,immediate_wsp 2>&1 | tee -a runs/logs/preview_llm.log
   $T report "${PREVIEW[@]}"
 fi
 if has replicate; then

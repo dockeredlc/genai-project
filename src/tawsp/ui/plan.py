@@ -33,6 +33,7 @@ MATCHED = "adamw_matched_tawsp_seconds"
 POOLS = ["llm", "gradient", "jump", "random"]
 PREVIEW_CONDS = ["adamw", "jump_lookahead", "jump_immediate", "gradient_lookahead", "random_lookahead"]
 PREVIEW_SEEDS = [201, 202]
+PREVIEW_LLM_CONDS = ["tawsp", "immediate_wsp"]  # the editor part of the preview (button "Run with <editor>")
 CODE_PATHS = ["src", "scripts", "configs", "tests", "docker", "pyproject.toml", "uv.lock"]
 LR_CURRENT, LR_CANDIDATE = 1.6e-3, 3.2e-3
 MOVEMENT_OPTIONS = ("continue", "both", "none")
@@ -276,6 +277,7 @@ class Plan:
             "image": {"title": "Build the GPT editor image", "argv": stage("image"), "env": env("image")},
             "check": {"title": "First live editor round", "argv": stage("check"), "env": env("check")},
             "preview": {"title": "Preview without the LLM", "argv": stage("preview"), "env": env("preview")},
+            "preview_llm": {"title": "Preview with the LLM editor", "argv": stage("preview_llm"), "env": env("preview_llm")},
             "replicate": {"title": "Replication, seeds 1 and 2", "argv": stage("replicate"), "env": env("replicate")},
             "freeze": {"title": "Freeze the protocol", "argv": stage("freeze"), "env": env("freeze")},
             "core": {"title": "Core experiments (steps 7–10)", "argv": stage("core"), "env": env("core")},
@@ -730,6 +732,26 @@ class Plan:
                           else "Building the preview report" if all(r["done"] for r in progs) else "Starting the next run")
             out["cadence"] = "a progress point every 50 updates"
             newest = max([newest] + [r["updated"] or 0 for r in progs])
+        elif key == "preview_llm":
+            pv = self.preview_study()
+            runs = [(s, c) for s in PREVIEW_SEEDS for c in PREVIEW_LLM_CONDS]
+            progs = [self._run_prog(self.runs / pv / c / f"seed_{s}", 2000) for s, c in runs]
+            pool = self.pools(pv, [201]).get("llm|201", {"status": "todo"})
+            pool_done = pool["status"] == "done"
+            out["fraction"] = min(1.0, (2 * pool_done + sum(r["step"] / r["total"] for r in progs)) / (2 + len(progs)))
+            done_walls = [r["wall"] for r in progs if r["done"] and r["wall"]]
+            per_run = sum(done_walls) / len(done_walls) if done_walls else 660.0  # ~7 min of training + 3 editor rounds
+            out["eta_s"] = (0.0 if pool_done else 1320.0) + sum(1 - r["step"] / r["total"] for r in progs) * per_run
+            out["items"] = [{"label": "Exp. B: the editor's edits followed to the end, seed 201",
+                             "state": "done" if pool_done else "running" if pool["status"] in ("running", "partial") else "waiting",
+                             "frac": 1.0 if pool_done else 0.0, "text": pool["status"]}]
+            out["items"] += [self._item(f"{COND_LABEL.get(c, c)}, seed {s}", r) for (s, c), r in zip(runs, progs)]
+            cur = next(((s, c, r) for (s, c), r in zip(runs, progs) if r["exists"] and not r["done"]), None)
+            out["now"] = ("Experiment B: the editor suggests edits at update 1,000 on seed 201, then each one is trained to the end" if not pool_done
+                          else f"{COND_LABEL.get(cur[1], cur[1])}, seed {cur[0]}: update {cur[2]['step']:,} of 2,000" if cur
+                          else "Building the preview report" if all(r["done"] for r in progs) else "Starting the next run")
+            out["cadence"] = "a progress point every 50 updates; the editor's rounds show in the console"
+            newest = max([newest] + [r["updated"] or 0 for r in progs])
         elif key == "replicate":
             items, fr, eta = [], [], 0.0
             for s in (1, 2):
@@ -854,6 +876,8 @@ class Plan:
             prev_grid = self.grid(self.preview_study(), PREVIEW_CONDS, PREVIEW_SEEDS)
             prev_pool = self.pools(self.preview_study(), [201]).get("jump|201", {"status": "todo"})
             prev_rep = self.report(self.preview_study())
+            llm_grid = self.grid(self.preview_study(), PREVIEW_LLM_CONDS, PREVIEW_SEEDS)
+            llm_pool = self.pools(self.preview_study(), [201]).get("llm|201", {"status": "todo"})
             old_rep = None if prev_rep else self.report("wt2_preview")
             repl = self.replication_data()
             core = self.grid(self.study, EVAL_A, seeds)
@@ -895,9 +919,15 @@ class Plan:
                 gpt_head = "Scripted editor: no login needed"
             put("gpt", "running" if run_key in ("image", "check") else "done" if gpt_done else "ready", gpt_head)
             pdone, ptot = count(prev_grid)
-            put("preview", "running" if run_key in ("preview", "preview_report") else "done" if prev_rep and pdone == ptot and prev_pool["status"] == "done" else "ready",
-                f"{pdone} of {ptot} runs, jump pool {'done' if prev_pool['status'] == 'done' else 'not done'}" + (", report ready" if prev_rep else ""),
-                progress=[pdone + (prev_pool["status"] == "done"), ptot + 1])
+            ldone, ltot = count(llm_grid)
+            no_llm_done = bool(prev_rep) and pdone == ptot and prev_pool["status"] == "done"
+            llm_done = ldone == ltot and llm_pool["status"] == "done"
+            put("preview", "running" if run_key in ("preview", "preview_report", "preview_llm") else "done" if no_llm_done and (llm_done or frozen) else "ready",
+                (f"without the editor: done; with the editor: " + ("done" if llm_done else "not started" if llm_pool["status"] == "todo" and all(c["status"] == "todo" for c in llm_grid.values())
+                                                                     else f"{ldone} of {ltot} runs, extra test {'done' if llm_pool['status'] == 'done' else 'not done'}")
+                 if no_llm_done else
+                 f"{pdone} of {ptot} runs, jump pool {'done' if prev_pool['status'] == 'done' else 'not done'}" + (", report ready" if prev_rep else "")),
+                progress=[pdone + (prev_pool["status"] == "done") + ldone + (llm_pool["status"] == "done"), ptot + 1 + ltot + 1])
             r12 = [s for s in repl["seeds"] if s["seed"] in (1, 2)]
             put("replicate", "running" if run_key == "replicate" or any(s["running"] for s in r12) else
                 "done" if len(r12) == 2 and all(s["done"] for s in r12) else "ready",
@@ -934,7 +964,8 @@ class Plan:
 
             return {"now": time.time(), "root": str(self.root), "study": self.study, "preview_study": self.preview_study(),
                     "frozen": frozen, "steps": st, "progress": prog, "git": git, "docker": docker, "lr": lr, "check": check,
-                    "preview": {"grid": prev_grid, "pool": prev_pool, "report": prev_rep, "old_report": old_rep, "conds": PREVIEW_CONDS, "seeds": PREVIEW_SEEDS},
+                    "preview": {"grid": prev_grid, "pool": prev_pool, "report": prev_rep, "old_report": old_rep, "conds": PREVIEW_CONDS, "seeds": PREVIEW_SEEDS,
+                                "llm_grid": llm_grid, "llm_pool": llm_pool, "llm_conds": PREVIEW_LLM_CONDS},
                     "replication": repl,
                     "core": {"grid": core, "pools": pools, "report": core_rep, "conds": EVAL_A, "seeds": seeds, "pool_names": POOLS},
                     "freeze": freeze, "test": test, "config": {"lr": (cfg.get("optim") or {}).get("lr"), "editor": cfg.get("editor") or {}},
