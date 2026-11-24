@@ -483,7 +483,7 @@ def run_shared(
         if proposer is None:
             raise ValueError("pool kind must be llm | random | gradient | jump | scripted")
         anchor_step = anchor_w = None
-        if pool in ("jump", "llm"):  # the jump rule and the editor's movement tool: AdamW's movement since the previous round
+        if pool in ("jump", "llm", "llm_fb"):  # the jump rule and the editor's movement tool: AdamW's movement since the previous round
             anchor_step = previous_round_step(cfg, t)
             anchor_w = adamw_weights_at(cfg, corpus, dev, seed, anchor_step, out_root)
         ctx = RoundContext(trainer, cfg, t, 0, 1, h, [], out / "pool", tag=f"shared_{pool}",

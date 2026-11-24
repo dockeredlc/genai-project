@@ -8,6 +8,7 @@ when freezing the protocol before evaluation seeds are run.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
@@ -133,6 +134,10 @@ class EditorConfig:
     # (the proposal's wording, prompt v2 text); "all" asks for every submission, as the non-LLM proposers always
     # fill the pool, and finish_round is refused while submissions are left.
     submissions: str = "optional"
+    # Part 3 (feedback, WeightLoop-style): a text file with the editor's own track record, added to its instructions
+    # for the conditions and pools that use it (tawsp_fb, pool llm_fb). Empty: no notebook, and the recipe hash is
+    # unchanged; otherwise the file's exact text is part of the recipe (see hash()).
+    notebook: str = ""
     # USD per million tokens (Claude Opus 5.5 first-party list prices, Nov 2026).
     price_input: float = 4.0
     price_output: float = 20.0
@@ -222,6 +227,11 @@ class Config:
             d["editor"].pop("movement_example")
         if d.get("editor", {}).get("submissions") == "optional":  # likewise
             d["editor"].pop("submissions")
+        if "editor" in d and not d["editor"].get("notebook"):  # likewise: no notebook
+            d["editor"].pop("notebook", None)
+        elif "editor" in d:  # the notebook's exact text is part of the recipe, so a frozen notebook cannot change
+            nb = Path(d["editor"]["notebook"])
+            d["editor"]["notebook_sha256"] = hashlib.sha256(nb.read_bytes()).hexdigest() if nb.exists() else "missing"
         for dotted in exclude:
             parts = dotted.split(".")
             cur = d
@@ -320,6 +330,9 @@ CONDITIONS: dict[str, dict[str, Any]] = {
         "horizon": "lookahead",
         "desc": "Offline heuristic editor through the LLM tool interface (pipeline check only).",
     },
+    # Part 3 (after the core runs; reported as a follow-up): TA-WSP whose editor also reads its own track record,
+    # editor.notebook, built from earlier edits that were each trained to the end of training.
+    "tawsp_fb": {"proposer": "llm_fb", "horizon": "lookahead", "desc": "TA-WSP with the feedback notebook (Part 3)."},
     "random_immediate": {
         "proposer": "random",
         "horizon": 0,

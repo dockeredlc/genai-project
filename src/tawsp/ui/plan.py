@@ -26,6 +26,9 @@ from typing import Any
 
 FULL_STUDY, FULL_CFG, FULL_PROTOCOL = "wt103_full", "configs/wt103_full.json", "protocol/frozen_protocol_wt103.json"  # core runs, part 2
 FULL_POOLS = ["llm", "jump"]
+# Part 3: Claude learns from its own track record (a follow-up with its own lock and fresh seeds)
+P3_STUDY, P3_LEARN, P3_CFG, P3_PROTOCOL = "wt2_part3", "wt2_part3_learn", "configs/wt2_part3.json", "protocol/frozen_protocol_part3.json"
+P3_CONDS, P3_POOLS, P3_SEEDS, P3_LEARN_SEEDS = ["adamw", "jump_lookahead", "tawsp", "tawsp_fb"], ["llm_fb", "llm"], [6, 7, 8, 9, 10], [201, 202, 203, 204]
 EVAL_A = ["adamw", "adamw_matched_tawsp_seconds", "immediate_wsp", "tawsp", "random_lookahead", "gradient_lookahead",
           "jump_lookahead", "jump_immediate"]
 NON_LLM = ["adamw", "random_lookahead", "gradient_lookahead", "jump_lookahead", "jump_immediate"]
@@ -41,7 +44,7 @@ LR_CURRENT, LR_CANDIDATE = 1.6e-3, 3.2e-3
 MOVEMENT_OPTIONS = ("continue", "both", "none")
 COND_LABEL = {"adamw": "AdamW", "jump_lookahead": "Jump + lookahead", "jump_immediate": "Jump + immediate",
               "gradient_lookahead": "Gradient + lookahead", "random_lookahead": "Random + lookahead", "immediate_wsp": "Immediate WSP",
-              "tawsp": "TA-WSP", "adamw_matched_tawsp_seconds": "AdamW, equal compute"}
+              "tawsp": "TA-WSP", "adamw_matched_tawsp_seconds": "AdamW, equal compute", "tawsp_fb": "TA-WSP + track record"}
 MANUAL_STEPS = ("analysis", "poster", "final")
 EXIT_MARK = "[ui] exit code "
 
@@ -286,6 +289,11 @@ class Plan:
             # later parts run from their own script, so a running part 1 never has its script edited underneath it
             "full": {"title": "Core runs, part 2: full scale", "argv": ["bash", "scripts/more_runs.sh"], "env": {"STAGES": "full"}},
             "full_report": {"title": "Rebuild the part 2 report", "argv": [tawsp, "report", "--config", FULL_CFG]},
+            "part3_learn": {"title": "Part 3, step 1: Claude learns from its track record", "argv": ["bash", "scripts/more_runs.sh"],
+                            "env": {"STAGES": "part3_learn"}},
+            "part3_test": {"title": "Part 3, step 2: lock it and test on seeds 6–10", "argv": ["bash", "scripts/more_runs.sh"],
+                           "env": {"STAGES": "part3_test"}},
+            "part3_report": {"title": "Rebuild the Part 3 report", "argv": [tawsp, "report", "--config", P3_CFG]},
             "report": {"title": "Rebuild the main report", "argv": [tawsp, "report", "--config", cfg]},
             "preview_report": {"title": "Rebuild the preview report",
                                "argv": [tawsp, "report", "--config", cfg, "--set", "study.name=wt2_preview_v2"]},
@@ -517,10 +525,10 @@ class Plan:
                         cells[f"{c}|{s}"]["nll"] = fin["audit_nll"]
         return cells
 
-    def pools(self, study: str, seeds: list[int]) -> dict[str, Any]:
+    def pools(self, study: str, seeds: list[int], names: list[str] | None = None) -> dict[str, Any]:
         root = self.runs / study / "shared"
         cells = {}
-        for p in POOLS:
+        for p in names or POOLS:
             for s in seeds:
                 d = root / p / f"seed_{s}"
                 st = "done" if (d / "summary.json").exists() else ("running" if d.exists() and time.time() - _newest(d) < 900
@@ -833,6 +841,64 @@ class Plan:
                 out["eta_current_s"] = (T - cur[2]["step"]) * cur[2]["rate"]
             out["cadence"] = f"a progress point every 50 updates; {ed} rounds take a minute or two each"
             newest = max(newest, _newest(self.runs / study))
+        elif key == "part3_learn":
+            learn, items, cur = self.pools(P3_LEARN, P3_LEARN_SEEDS, ["llm_fb"]), [], None
+            for s in P3_LEARN_SEEDS:
+                st = learn[f"llm_fb|{s}"]["status"]
+                props = _rj(self.runs / P3_LEARN / "shared" / "llm_fb" / f"seed_{s}" / "pool" / "proposals.json")
+                n_tot = 1 + 2 * len(props) if isinstance(props, list) and props else 7
+                n_end = n_tot if st == "done" else 0 if st == "todo" else \
+                    min(n_tot, len(re.findall(rf"\[Exp\. B · llm_fb pool · seed {s}\] candidate \d+ ", tail)))
+                frac = 1.0 if st == "done" else 0.0 if st == "todo" else 0.05 + 0.95 * n_end / n_tot
+                if st in ("running", "partial") and cur is None:
+                    cur = (s, n_end, n_tot, bool(props))
+                items.append({"label": f"Practice seed {s}", "state": "done" if st == "done" else "running" if st in ("running", "partial") else "waiting",
+                              "frac": frac, "text": "done" if st == "done" else "waiting" if st == "todo" else
+                              f"{n_end} of {n_tot} edits trained to the end" if props else "Claude is suggesting edits"})
+            out.update(items=items, fraction=sum(i["frac"] for i in items) / len(items), eta_s=sum(1 - i["frac"] for i in items) * 1500.0,
+                       cadence="the bar moves each time an edit is trained to the end (every 3–4 minutes)")
+            out["now"] = ((f"Practice seed {cur[0]}: " + (f"Claude's edits trained to the end, {cur[1]} of {cur[2]}" if cur[3]
+                          else "Claude reads its track record and suggests edits")) if cur
+                          else "Updating the track record" if all(i["state"] == "done" for i in items) else "Getting ready")
+            if (self.runs / P3_LEARN).exists():
+                newest = max(newest, _newest(self.runs / P3_LEARN))
+        elif key in ("part3_test", "part3_report"):
+            grid, pools = self.grid(P3_STUDY, P3_CONDS, P3_SEEDS), self.pools(P3_STUDY, P3_SEEDS, P3_POOLS)
+            r_done = sum(v["status"] == "done" for v in grid.values())
+            rounds = sum(v["rounds"] for k, v in grid.items() if k.split("|")[0] in ("tawsp", "tawsp_fb"))
+            def pool_part(name: str) -> tuple[int, float, str]:
+                done, part, txt = 0, 0.0, ""
+                for s in P3_SEEDS:
+                    st = pools[f"{name}|{s}"]["status"]
+                    if st == "done":
+                        done += 1
+                    elif st in ("running", "partial"):
+                        props = _rj(self.runs / P3_STUDY / "shared" / name / f"seed_{s}" / "pool" / "proposals.json")
+                        n_tot = 1 + 2 * len(props) if isinstance(props, list) and props else 7
+                        n_end = min(n_tot, len(re.findall(rf"\[Exp\. B · {name} pool · seed {s}\] candidate \d+ ", tail)))
+                        part, txt = n_end / n_tot, f"seed {s}: {n_end} of {n_tot} edits trained to the end" if props else f"seed {s}: Claude is suggesting edits"
+                return done, part, txt
+            fb, pl = pool_part("llm_fb"), pool_part("llm")
+            out["items"] = [
+                {"label": "Full runs, seeds 6–10", "state": "done" if r_done == len(grid) else "running", "frac": r_done / len(grid),
+                 "text": f"{r_done} of {len(grid)} runs · {rounds} of 30 Claude rounds"},
+                {"label": "Extra tests, with the record", "state": "done" if fb[0] == 5 else "running" if fb[0] or fb[2] else "waiting",
+                 "frac": (fb[0] + fb[1]) / 5, "text": f"{fb[0]} of 5" + (f" · now {fb[2]}" if fb[2] else "")},
+                {"label": "Extra tests, without it", "state": "done" if pl[0] == 5 else "running" if pl[0] or pl[2] else "waiting",
+                 "frac": (pl[0] + pl[1]) / 5, "text": f"{pl[0]} of 5" + (f" · now {pl[2]}" if pl[2] else "")}]
+            out["fraction"] = (r_done + 2 * (fb[0] + fb[1] + pl[0] + pl[1])) / (len(grid) + 20)
+            cur = next(((c, s) for c in P3_CONDS for s in P3_SEEDS if grid[f"{c}|{s}"]["status"] == "running"), None)
+            if cur:
+                prog = self._run_prog(self.runs / P3_STUDY / cur[0] / f"seed_{cur[1]}", 2000)
+                out["now"] = f"{COND_LABEL.get(cur[0], cur[0])}, seed {cur[1]}: update {prog['step']:,} of 2,000"
+                if prog["rate"]:
+                    out["eta_current_s"] = (2000 - prog["step"]) * prog["rate"]
+            else:
+                out["now"] = (f"Experiment B, Claude with its record, {fb[2]}" if fb[2] else f"Experiment B, Claude without it, {pl[2]}" if pl[2]
+                              else "Locking the record, then the runs" if not (self.root / P3_PROTOCOL).exists() else "Working (see the console)")
+            out["cadence"] = "a progress point every 50 updates; Claude rounds take a minute or two each"
+            if (self.runs / P3_STUDY).exists():
+                newest = max(newest, _newest(self.runs / P3_STUDY))
         elif key == "check":
             base = self.runs / self.preview_study() / "editor_check"
             dirs = sorted((d for d in base.glob("seed_*/step_*") if d.is_dir() and _mtime(d) >= job["started"] - 5), key=_newest)
@@ -922,6 +988,10 @@ class Plan:
             full_grid, full_rep = self.grid(FULL_STUDY, EVAL_A, full_seeds), self.report(FULL_STUDY)
             full_pools = {k: v for k, v in self.pools(FULL_STUDY, full_seeds).items() if k.split("|")[0] in FULL_POOLS}
             full_frozen = (self.root / FULL_PROTOCOL).exists()
+            p3_grid, p3_pools = self.grid(P3_STUDY, P3_CONDS, P3_SEEDS), self.pools(P3_STUDY, P3_SEEDS, P3_POOLS)
+            p3_learn, p3_rep, p3_frozen = self.pools(P3_LEARN, P3_LEARN_SEEDS, ["llm_fb"]), self.report(P3_STUDY), (self.root / P3_PROTOCOL).exists()
+            nb_path = self.root / ("protocol/part3_notebook.md" if p3_frozen else f"runs/{P3_LEARN}/notebook.md")
+            nb_text = nb_path.read_text()[:40000] if nb_path.exists() else None
             freeze = self.freeze_data()
             test = self.test_data()
 
@@ -999,6 +1069,14 @@ class Plan:
                 else "blocked" if blocked else "ready",
                 (f"{f_done} of {f_tot} runs and {fb_done} of {fb_tot} pools finished" if full_frozen or f_done else "Not started; its settings are locked when it starts"),
                 progress=[f_done + fb_done, f_tot + fb_tot])
+            part1_llm = all(pools.get(f"llm|{s}", {}).get("status") == "done" for s in seeds)
+            l_done = sum(v["status"] == "done" for v in p3_learn.values())
+            t_done, t_tot = count(p3_grid)[0] + count(p3_pools)[0], len(p3_grid) + len(p3_pools)
+            put("part3", "running" if run_key in ("part3_learn", "part3_test", "part3_report") else "done" if p3_rep and t_done == t_tot
+                else "blocked" if blocked or not part1_llm else "ready",
+                (f"Learning loop: {l_done} of {len(p3_learn)} practice seeds; " + (f"test: {t_done} of {t_tot} finished" if p3_frozen else "test not started"))
+                if l_done or p3_frozen else "Waits for part 1’s Experiment B with Claude" if not part1_llm else "Not started",
+                progress=[l_done + t_done, len(p3_learn) + t_tot])
             man = prog.get("manual") or {}
             put("analysis", "done" if (man.get("analysis") or {}).get("done") else "ready" if core_rep else "blocked",
                 "Report ready to analyse" if core_rep else "Waits for the core report")
@@ -1015,6 +1093,9 @@ class Plan:
                     "core": {"grid": core, "pools": pools, "report": core_rep, "conds": EVAL_A, "seeds": seeds, "pool_names": POOLS},
                     "full": {"grid": full_grid, "pools": full_pools, "report": full_rep, "conds": EVAL_A, "seeds": full_seeds, "pool_names": FULL_POOLS,
                              "frozen": full_frozen, "total_steps": 14000},
+                    "part3": {"grid": p3_grid, "pools": p3_pools, "learn": p3_learn, "report": p3_rep, "frozen": p3_frozen, "seeds": P3_SEEDS,
+                              "learn_seeds": P3_LEARN_SEEDS, "conds": P3_CONDS, "pool_names": P3_POOLS, "notebook": nb_text,
+                              "notebook_edits": nb_text.count("\n- Seed ") if nb_text else 0},
                     "freeze": freeze, "test": test, "config": {"lr": (cfg.get("optim") or {}).get("lr"), "editor": cfg.get("editor") or {}},
                     "recipe": self.recipe(),
                     "jobs": list(reversed(self.jobs.jobs[-30:])), "running": running, "light_running": light_running,

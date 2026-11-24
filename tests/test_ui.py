@@ -419,3 +419,24 @@ def test_team_live_publishes_to_its_own_branch_and_reads_teammates(tmp_path: Pat
     assert a.others == []  # one's own branch is not shown back
     a.set_sharing(False)
     assert a.status()["sharing"] is False
+
+
+def test_part3_progress_and_status(tmp_path: Path) -> None:
+    """Part 3's learning loop counts each practice seed's edits trained to the end; the step waits for part 1's LLM pools."""
+    import time as _t
+
+    plan = _plan_repo(tmp_path)
+    logs = tmp_path / "runs" / "logs" / "ui_jobs"
+    logs.mkdir(parents=True)
+    pool = tmp_path / "runs" / "wt2_part3_learn" / "shared" / "llm_fb"
+    (pool / "seed_201").mkdir(parents=True)
+    (pool / "seed_201" / "summary.json").write_text("{}")
+    (pool / "seed_202" / "pool").mkdir(parents=True)
+    (pool / "seed_202" / "pool" / "proposals.json").write_text(json.dumps([{}, {}, {}]))
+    log = logs / "p3.log"
+    log.write_text("".join(f"10:0{i}:00 [Exp. B · llm_fb pool · seed 202] candidate {i} (pool): final perplexity 248.00\n" for i in range(3)))
+    lv = plan.live({"id": "p3", "key": "part3_learn", "title": "p3", "status": "running", "started": _t.time() - 60, "log": str(log)})
+    assert [i["text"] for i in lv["items"][:3]] == ["done", "3 of 7 edits trained to the end", "waiting"]
+    assert lv["now"] == "Practice seed 202: Claude's edits trained to the end, 3 of 7" and 0.25 < lv["fraction"] < 0.75
+    st = plan.snapshot()["steps"]["part3"]
+    assert st["status"] == "blocked" and st["headline"].startswith("Learning loop: 1 of 4 practice seeds")

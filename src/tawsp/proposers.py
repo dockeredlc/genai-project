@@ -330,10 +330,11 @@ LLM_BACKENDS = ("claude", "claude_code", "codex")
 class EditorProposer(Proposer):
     """Runs an editor (Claude, GPT through Codex, or the scripted stand-in) through the restricted workspace."""
 
-    def __init__(self, backend: str, cfg: Config):
+    def __init__(self, backend: str, cfg: Config, notebook: str = ""):
         from .editor import make_editor
 
         self.backend = backend
+        self.notebook = notebook  # Part 3: the editor's track record, added to its instructions (empty: none)
         self.editor = make_editor(backend, cfg)
         self.is_llm = backend in LLM_BACKENDS
         self.name = "llm" if self.is_llm else backend
@@ -346,6 +347,7 @@ class EditorProposer(Proposer):
         from .editor.live import FILENAME, LiveLog
 
         ws = EditorWorkspace(ctx, source="llm" if self.is_llm else self.backend)
+        ws.notebook = self.notebook
         ecfg = ctx.cfg.editor
         live = LiveLog(ctx.archive_dir / FILENAME if ctx.archive_dir is not None else None)
         ws.live = live
@@ -401,6 +403,10 @@ def make_proposer(kind: str | None, cfg: Config, seed: int | None = None, condit
                 raise ValueError("editor.backend=replay needs editor.replay_dir (may use {seed} / {condition})")
             return ReplayProposer(cfg.editor.replay_dir.format(seed=seed, condition=condition))
         return EditorProposer(cfg.editor.backend, cfg)
+    if kind == "llm_fb":  # Part 3: the same editor, plus its track record (editor.notebook)
+        if not cfg.editor.notebook or not Path(cfg.editor.notebook).exists():
+            raise ValueError(f"the llm_fb editor needs editor.notebook, a text file (got {cfg.editor.notebook!r})")
+        return EditorProposer(cfg.editor.backend, cfg, notebook=Path(cfg.editor.notebook).read_text())
     if kind == "scripted":
         return EditorProposer("scripted", cfg)
     raise ValueError(f"unknown proposer '{kind}'")

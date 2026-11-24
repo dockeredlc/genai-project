@@ -380,6 +380,7 @@ def _tool_line(name: str, args: Any, result: dict[str, Any], is_error: bool) -> 
 
 class EditorWorkspace:
     live: Any = None  # optional LiveLog (editor UI side channel); set by the proposer
+    notebook: str = ""  # Part 3: the editor's track record (llm_fb only); set by the proposer
 
     def __init__(self, ctx: "RoundContext", source: str = "llm"):
         tr = ctx.trainer

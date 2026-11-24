@@ -115,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("shared", help="Experiment B: shared-checkpoint immediate vs lookahead selection")
     _common(p)
-    p.add_argument("--pool", default="llm", choices=["llm", "random", "gradient", "jump", "scripted"])
+    p.add_argument("--pool", default="llm", choices=["llm", "llm_fb", "random", "gradient", "jump", "scripted"])
     p.add_argument("--seeds", default=None)
     p.add_argument("--protocol", default=None)
     p.add_argument("--allow-unfrozen", action="store_true", help="run evaluation seeds without a frozen protocol")
@@ -137,6 +137,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("report", help="aggregate a study directory into report.json / report.md")
     _common(p)
+
+    p = sub.add_parser("notebook", help="Part 3: write the editor's track record from finished Experiment B pools")
+    _common(p)
+    p.add_argument("--pools", nargs="+", required=True, help="pool directories holding seed_*/summary.json, e.g. runs/wt2_main/shared/llm")
+    p.add_argument("--runs", nargs="*", default=[], help="study directories whose tawsp and adamw runs give the full-run line")
+    p.add_argument("--out", required=True, help="where to write the notebook (a text file)")
 
     p = sub.add_parser("generations", help="secondary diagnostics: fixed-prompt generations and repetition rates")
     _common(p)
@@ -284,6 +290,13 @@ def main(argv: list[str] | None = None) -> int:
         rep = build_report(study_root(cfg, args.out_root))
         print((Path(study_root(cfg, args.out_root)) / "report.md").read_text())
         del rep
+    elif args.cmd == "notebook":
+        from .notebook import build_notebook
+
+        text = build_notebook(args.pools, args.runs, rho=cfg.edit.rho, horizon=cfg.edit.horizon)
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text)
+        print(text)
     elif args.cmd == "generations":
         from .experiments import study_root
         from .generation import run_generations

@@ -143,7 +143,7 @@ def render_system_prompt(ws: "EditorWorkspace") -> str:
     c = ws.cfg
     hd = c.model.d_model // c.model.n_head
     rank_note, _ = _rank_texts(c.edit.max_rank, c.model.d_model)
-    return SYSTEM_TEMPLATE.format(
+    text = SYSTEM_TEMPLATE.format(
         max_candidates=c.edit.max_candidates,
         n_layer=c.model.n_layer,
         d_model=c.model.d_model,
@@ -171,6 +171,9 @@ def render_system_prompt(ws: "EditorWorkspace") -> str:
         movement_block=movement_block(getattr(c.editor, "movement_example", "continue"), c.edit.max_rank, c.model.d_model),
         **submission_texts(getattr(c.editor, "submissions", "optional"), c.edit.max_candidates),
     )
+    # Part 3: the editor's own track record, after the (unchanged) instructions. Only the llm_fb editor has one.
+    notebook = (getattr(ws, "notebook", "") or "").strip()
+    return text + ("\n\n" + notebook + "\n" if notebook else "")
 
 
 def render_round_brief(ws: "EditorWorkspace") -> str:

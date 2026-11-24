@@ -70,6 +70,8 @@ PAIRWISE = [
     ("tawsp", "scripted_lookahead"),
     ("immediate_wsp", "jump_immediate"),
     ("jump_lookahead", "jump_immediate"),
+    ("tawsp_fb", "tawsp"),  # Part 3: does the track record help?
+    ("tawsp_fb", "jump_lookahead"),
 ]
 
 
