@@ -62,11 +62,14 @@ class TeamLive:
 
     # ------------------------------------------------------------------ git
     def _git(self, *args: str, data: str | None = None, timeout: float = 60) -> str:
+        # Bytes in and out: in text mode, Windows turns "\n" into "\r\n", which made mktree name the file "status.json\r".
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-        r = subprocess.run(["git", *args], cwd=self.root, input=data, capture_output=True, text=True, timeout=timeout, env=env)
+        r = subprocess.run(["git", *args], cwd=self.root, input=data.encode() if data is not None else None,
+                           capture_output=True, timeout=timeout, env=env)
+        out, err = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
         if r.returncode != 0:
-            raise RuntimeError((r.stderr or r.stdout or f"git {args[0]} failed").strip().splitlines()[-1][:300])
-        return r.stdout.strip()
+            raise RuntimeError(((err or out).strip().splitlines() or [f"git {args[0]} failed"])[-1][:300])
+        return out.strip()
 
     # ------------------------------------------------------------------ publishing
     def _loop(self) -> None:
@@ -107,7 +110,9 @@ class TeamLive:
         }
 
     def publish(self) -> None:
-        data = json.dumps(self.payload(), separators=(",", ":")).replace(str(Path.home()), "~")  # no local paths
+        data = json.dumps(self.payload(), separators=(",", ":"))
+        for home in {json.dumps(str(Path.home()))[1:-1], str(Path.home()), Path.home().as_posix()}:  # no local paths (Windows too)
+            data = data.replace(home, "~")
         blob = self._git("hash-object", "-w", "--stdin", data=data)
         tree = self._git("mktree", data=f"100644 blob {blob}\tstatus.json\n")
         commit = self._git("commit-tree", tree, "-m", f"Live status from {self.who}")
@@ -123,8 +128,10 @@ class TeamLive:
             for ref in refs:
                 if ref.endswith("/" + self.branch.split("/", 1)[1]):
                     continue  # our own
-                try:
-                    st = json.loads(self._git("show", f"{ref}:status.json"))
+                try:  # tolerate snapshots from the first Windows version, whose file was named "status.json\r"
+                    name = next((n for n in self._git("ls-tree", "--name-only", ref).split("\n") if n.strip().strip('"').startswith("status.json")), "")
+                    name = name.strip().strip('"').replace("\\r", "\r")
+                    st = json.loads(self._git("show", f"{ref}:{name}"))
                 except (RuntimeError, ValueError):
                     continue
                 if isinstance(st, dict) and st.get("v") == 1:

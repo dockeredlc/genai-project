@@ -440,3 +440,25 @@ def test_part3_progress_and_status(tmp_path: Path) -> None:
     assert lv["now"] == "Practice seed 202: Claude's edits trained to the end, 3 of 7" and 0.25 < lv["fraction"] < 0.75
     st = plan.snapshot()["steps"]["part3"]
     assert st["status"] == "blocked" and st["headline"].startswith("Learning loop: 1 of 4 practice seeds")
+
+
+def test_team_live_reads_a_snapshot_named_with_a_windows_carriage_return(tmp_path: Path) -> None:
+    """The first Windows version wrote the file as 'status.json\\r'; such snapshots stay readable."""
+    import subprocess
+
+    from tawsp.ui.teamlive import TeamLive
+
+    repo, remote = tmp_path / "repo", tmp_path / "remote.git"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for k, v in (("user.name", "Bo"), ("user.email", "bo@example.com")):
+        subprocess.run(["git", "-C", str(repo), "config", k, v], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(remote)], check=True)
+    git = lambda *a, data=None: subprocess.run(["git", "-C", str(repo), *a], input=data, capture_output=True, check=True).stdout.decode().strip()  # noqa: E731
+    blob = git("hash-object", "-w", "--stdin", data=b'{"v": 1, "who": "Win Teammate", "at": 1, "running": false}')
+    tree = git("mktree", data=f"100644 blob {blob}\tstatus.json\r\n".encode())
+    git("push", "-q", "origin", f"{git('commit-tree', tree, '-m', 'x')}:refs/heads/live/win-teammate")
+    t = TeamLive(_plan_repo(repo), start=False)
+    t._fetch()
+    assert [o["who"] for o in t.others] == ["Win Teammate"] and t.fetch_error is None
