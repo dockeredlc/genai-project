@@ -506,6 +506,10 @@ class Plan:
                     st = "failed"
                 n_rounds = len(list((d / "rounds").glob("step_*/round.json"))) if (d / "rounds").exists() else 0
                 cells[f"{c}|{s}"] = {"status": st, "rounds": n_rounds}
+                if st == "done":  # the final score, so the page can show results as runs finish (the settings are frozen)
+                    fin = (_rj(d / "summary.json") or {}).get("final") or {}
+                    if _finite(fin.get("audit_nll")):
+                        cells[f"{c}|{s}"]["nll"] = fin["audit_nll"]
         return cells
 
     def pools(self, study: str, seeds: list[int]) -> dict[str, Any]:
@@ -806,7 +810,7 @@ class Plan:
             out["now"] = (f"{COND_LABEL.get(cur[0], cur[0])}, seed {cur[1]}: update {cur[2]['step']:,} of 2,000") if cur else "Working (see the console)"
             if cur and cur[2]["rate"]:
                 out["eta_current_s"] = (2000 - cur[2]["step"]) * cur[2]["rate"]
-            out["cadence"] = f"a progress point every 50 updates; {ed} rounds take 10–20 min each"
+            out["cadence"] = f"a progress point every 50 updates; {ed} rounds take a minute or two each"
             newest = max(newest, _newest(self.runs / self.study))
         elif key == "check":
             base = self.runs / self.preview_study() / "editor_check"
