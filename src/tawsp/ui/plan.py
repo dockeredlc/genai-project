@@ -826,7 +826,9 @@ class Plan:
                     if grid[f"{c}|{s}"]["status"] == "running":
                         cur = (c, s, self._run_prog(self.runs / study / c / f"seed_{s}", T))
             out["now"] = (f"{COND_LABEL.get(cur[0], cur[0])}, seed {cur[1]}: update {cur[2]['step']:,} of {T:,}") if cur else "Working (see the console)"
-            bp = next((k for k, v in pools.items() if v["status"] == "running"), None) if cur is None else None
+            # a pool writes nothing for ~20 min while it trains its branches, so a "partial" one is usually the one running
+            bp = None if cur is not None else (next((k for k, v in pools.items() if v["status"] == "running"), None)
+                                               or next((k for k, v in pools.items() if v["status"] == "partial"), None))
             if bp:  # Experiment B writes nothing per edit until a pool ends: count the edits the log says are trained to the end
                 pool, bs = bp.split("|")
                 props = _rj(self.runs / study / "shared" / pool / f"seed_{bs}" / "pool" / "proposals.json")
