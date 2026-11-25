@@ -87,7 +87,7 @@ LAB_POOLS = [("jump", "the automatic rule’s edits"), ("llm", "your edits"), ("
 
 
 def lab_findings(study_dir: str | Path) -> list[str]:
-    """What the lab measured in an earlier study, as plain facts (selection split only): full runs and single edits."""
+    """What earlier experiments in this study measured, as plain facts (selection split only): full runs and single edits."""
     d = Path(study_dir)
     lines: list[str] = []
     for cond, label in LAB_RUNS:
@@ -170,7 +170,8 @@ def build_notebook(pool_dirs: Iterable[str | Path], run_dirs: Iterable[str | Pat
     ]
     lab = lab_findings(lab_dir) if lab_dir else []
     if lab:
-        lines += ["## What the lab has measured so far", "", "Same model, data and settings, on other seeds. + means better.", ""] + lab + [""]
+        lines += ["## What earlier experiments in this study measured", "",
+                  "These ran before you, with the same model, data and settings, on other seeds. + means better.", ""] + lab + [""]
     lines += [
         "## Your own edits: summary",
         f"- {n} of your edits were followed to the end of training.",
