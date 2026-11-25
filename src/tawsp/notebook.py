@@ -57,6 +57,7 @@ def collect(pool_dirs: Iterable[str | Path]) -> list[dict[str, Any]]:
                     "why": " ".join((c.get("rationale") or "").split()), "matrices": len(c.get("matrices") or []),
                     "size": max(rn) if rn else None, "diverged": c.get("diverged"),
                     "g": {u: _g(c, u) for u in (0, h, 250, end)}, "twin_end": _g(twins.get(c.get("patch_id")), end),
+                    "g500": _g(c, 500),
                     "picked": [name for name, key in (("right-away judge", "immediate_winner"), (f"{h}-update judge", "lookahead_winner"))
                                if s.get(key) == c["index"]],
                 })
@@ -74,7 +75,73 @@ def full_runs(study_dirs: Iterable[str | Path], condition: str = "tawsp") -> lis
     return out
 
 
-def build_notebook(pool_dirs: Iterable[str | Path], run_dirs: Iterable[str | Path] = (), rho: float = 0.1, horizon: int = 50) -> str:
+LAB_RUNS = [  # (condition, how the editor is told about it)
+    ("jump_lookahead", "An automatic rule that, every round, pushes each matrix further along its own movement since the previous round (what get_movement shows), judged 50 updates later"),
+    ("jump_immediate", "The same rule, judged right away"),
+    ("tawsp", "Your edits, judged 50 updates later"),
+    ("immediate_wsp", "Your edits, judged right away"),
+    ("random_lookahead", "Random edits of the same size, judged 50 updates later"),
+    ("gradient_lookahead", "One big step along the training gradient, judged 50 updates later"),
+]
+LAB_POOLS = [("jump", "the automatic rule’s edits"), ("llm", "your edits"), ("random", "random edits of the same size"), ("gradient", "gradient steps")]
+
+
+def lab_findings(study_dir: str | Path) -> list[str]:
+    """What the lab measured in an earlier study, as plain facts (selection split only): full runs and single edits."""
+    d = Path(study_dir)
+    lines: list[str] = []
+    for cond, label in LAB_RUNS:
+        g = full_runs([d], cond)
+        if g:
+            lines.append(f"- {label}: {fmt(pct(mean(g)))} (better on {sum(x > 0 for x in g)} of {len(g)})")
+    if lines:
+        lines.insert(0, "Whole training runs with 3 editing rounds, compared at the end of training with plain training on the same seed:")
+        worth, cost = exchange(d)
+        if worth is not None and cost:
+            lines.append(f"- Cost: judging edits 50 updates later used about {cost:,.0f} extra training updates per run. The automatic rule’s whole gain "
+                         f"at the end equals about {worth:,.0f} updates of ordinary training at that point.")
+    curves, t0 = [], None
+    for pool, label in LAB_POOLS:
+        E = collect([d / "shared" / pool])
+        if not E:
+            continue
+        t0 = t0 or E[0]["t"]
+        avg = lambda vals: fmt(mean(vals)) if vals else "n/a"  # noqa: E731
+        curves.append(f"- {label}: right after {avg([e['g'][0] for e in E if e['g'][0] is not None])} · "
+                      f"{E[0]['h']} updates later {avg([e['g'][e['h']] for e in E if e['g'][e['h']] is not None])} · "
+                      f"500 later {avg([e['g500'] for e in E if e['g500'] is not None])} · "
+                      f"at the end {avg([e['g'][e['end']] for e in E if e['g'][e['end']] is not None])}")
+    if curves:
+        lines += ["", f"Single edits made at update {t0:,} and followed to the end of training, compared with no edit (averages):"] + curves
+    return lines
+
+
+def exchange(d: Path, cond: str = "jump_lookahead") -> tuple[float | None, float | None]:
+    """(the condition's end-of-training gain in updates of plain training, its extra branch updates per run), selection split."""
+    import numpy as np
+
+    worth, cost = [], []
+    for f in sorted(Path(d, cond).glob("seed_*/summary.json")):
+        a_dir = Path(d, "adamw", f.parent.name)
+        if not (a_dir / "metrics.jsonl").exists() or not (a_dir / "summary.json").exists():
+            continue
+        rows = [json.loads(x) for x in (a_dir / "metrics.jsonl").read_text().splitlines() if x.strip()]
+        T = max(r["step"] for r in rows)
+        pts = [(r["step"], r["sel_nll"]) for r in rows if r.get("sel_nll") is not None and r["step"] >= 0.75 * T]
+        if len(pts) < 3:
+            continue
+        slope = float(np.polyfit([p[0] for p in pts], [p[1] for p in pts], 1)[0])
+        s = json.loads(f.read_text())
+        gain = json.loads((a_dir / "summary.json").read_text())["final"]["sel_nll"] - s["final"]["sel_nll"]
+        if slope < 0:
+            worth.append(gain / -slope)
+        b = (s.get("ledger") or {}).get("buckets") or {}
+        cost.append(sum(v.get("count", 0) for k, v in b.items() if "branch" in k and isinstance(v, dict)))
+    return (mean(worth) if worth else None), (mean(cost) if cost else None)
+
+
+def build_notebook(pool_dirs: Iterable[str | Path], run_dirs: Iterable[str | Path] = (), rho: float = 0.1, horizon: int = 50,
+                   lab_dir: str | Path | None = None) -> str:
     E = collect(pool_dirs)
     if not E:
         raise ValueError("no finished Experiment B pools with the editor's suggestions in the given directories")
@@ -100,7 +167,12 @@ def build_notebook(pool_dirs: Iterable[str | Path], run_dirs: Iterable[str | Pat
         "Only the end of training counts. An edit that helps right after it is made and then fades leaves the model no better "
         "than not editing at all.",
         "",
-        "## Summary",
+    ]
+    lab = lab_findings(lab_dir) if lab_dir else []
+    if lab:
+        lines += ["## What the lab has measured so far", "", "Same model, data and settings, on other seeds. + means better.", ""] + lab + [""]
+    lines += [
+        "## Your own edits: summary",
         f"- {n} of your edits were followed to the end of training.",
         f"- Better than no edit (by more than {SAME:.2f}%): right after the edit {b0} of {n}; {E[0]['h']} updates later {bh} of {n}; "
         f"at the end of training {bend} of {n} ({wend} {'was' if wend == 1 else 'were'} worse, the rest about the same).",

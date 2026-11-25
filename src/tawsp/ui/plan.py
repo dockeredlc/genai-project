@@ -28,7 +28,8 @@ FULL_STUDY, FULL_CFG, FULL_PROTOCOL = "wt103_full", "configs/wt103_full.json", "
 FULL_POOLS = ["llm", "jump"]
 # Part 3: Claude learns from its own track record (a follow-up with its own lock and fresh seeds)
 P3_STUDY, P3_LEARN, P3_CFG, P3_PROTOCOL = "wt2_part3", "wt2_part3_learn", "configs/wt2_part3.json", "protocol/frozen_protocol_part3.json"
-P3_CONDS, P3_POOLS, P3_SEEDS, P3_LEARN_SEEDS = ["adamw", "jump_lookahead", "tawsp", "tawsp_fb"], ["llm_fb", "llm"], [6, 7, 8, 9, 10], [201, 202, 203, 204]
+P3_CONDS, P3_POOLS, P3_SEEDS, P3_LEARN_SEEDS = (["adamw", "jump_lookahead", "tawsp", "tawsp_fb", "adamw_matched_tawsp_fb_seconds"], ["llm_fb", "llm"],
+                                                [6, 7, 8, 9, 10], [201, 202, 203, 204])
 EVAL_A = ["adamw", "adamw_matched_tawsp_seconds", "immediate_wsp", "tawsp", "random_lookahead", "gradient_lookahead",
           "jump_lookahead", "jump_immediate"]
 NON_LLM = ["adamw", "random_lookahead", "gradient_lookahead", "jump_lookahead", "jump_immediate"]
@@ -44,7 +45,8 @@ LR_CURRENT, LR_CANDIDATE = 1.6e-3, 3.2e-3
 MOVEMENT_OPTIONS = ("continue", "both", "none")
 COND_LABEL = {"adamw": "AdamW", "jump_lookahead": "Jump + lookahead", "jump_immediate": "Jump + immediate",
               "gradient_lookahead": "Gradient + lookahead", "random_lookahead": "Random + lookahead", "immediate_wsp": "Immediate WSP",
-              "tawsp": "TA-WSP", "adamw_matched_tawsp_seconds": "AdamW, equal compute", "tawsp_fb": "TA-WSP + track record"}
+              "tawsp": "TA-WSP", "adamw_matched_tawsp_seconds": "AdamW, equal compute", "tawsp_fb": "TA-WSP + track record",
+              "adamw_matched_tawsp_fb_seconds": "AdamW, equal compute"}
 MANUAL_STEPS = ("analysis", "poster", "final")
 EXIT_MARK = "[ui] exit code "
 
@@ -883,7 +885,7 @@ class Plan:
             fb, pl = pool_part("llm_fb"), pool_part("llm")
             out["items"] = [
                 {"label": "Full runs, seeds 6–10", "state": "done" if r_done == len(grid) else "running", "frac": r_done / len(grid),
-                 "text": f"{r_done} of {len(grid)} runs · {rounds} of 30 Claude rounds"},
+                 "text": f"{r_done} of {len(grid)} runs · {rounds} of 30 Claude rounds"},  # includes the equal-compute AdamW runs
                 {"label": "Extra tests, with the record", "state": "done" if fb[0] == 5 else "running" if fb[0] or fb[2] else "waiting",
                  "frac": (fb[0] + fb[1]) / 5, "text": f"{fb[0]} of 5" + (f" · now {fb[2]}" if fb[2] else "")},
                 {"label": "Extra tests, without it", "state": "done" if pl[0] == 5 else "running" if pl[0] or pl[2] else "waiting",

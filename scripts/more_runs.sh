@@ -12,7 +12,7 @@
 #             random twin; the record is rebuilt after every seed                  (~2 h, 4 Claude rounds)
 #   part3_test   Part 3, step 2: lock the record and the settings (protocol/frozen_protocol_part3.json), then
 #             test once on fresh seeds 6-10: AdamW, jump + lookahead, TA-WSP without and with the record,
-#             and Experiment B pools llm and llm_fb                                (~7 h, 40 Claude rounds)
+#             Experiment B pools llm and llm_fb, and equal-compute AdamW           (~8 h, 40 Claude rounds)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 T=".venv/bin/tawsp"
@@ -48,7 +48,7 @@ if has part3_learn; then
   C3="${PART3_CFG:-configs/wt2_part3.json}"; L3="runs/wt2_part3_learn"; NB="$L3/notebook.md"
   [[ -e "$P" ]] || { echo "part 1 must be frozen first" >&2; exit 1; }
   ls runs/wt2_main/shared/llm/seed_*/summary.json >/dev/null 2>&1 || { echo "part 1's Experiment B with Claude must be done first" >&2; exit 1; }
-  NBARGS=(--config "$C3" --pools runs/wt2_main/shared/llm "$L3/shared/llm_fb" --runs runs/wt2_main --out "$NB")
+  NBARGS=(--config "$C3" --pools runs/wt2_main/shared/llm "$L3/shared/llm_fb" --runs runs/wt2_main --lab runs/wt2_main --out "$NB")
   $T notebook "${NBARGS[@]}" > /dev/null
   for s in ${PART3_SEEDS:-201 202 203 204}; do
     if [[ -e "$L3/shared/llm_fb/seed_$s/summary.json" ]]; then continue; fi
@@ -75,6 +75,8 @@ if has part3_test; then
   for pool in llm_fb llm; do
     $T shared --config "$C3" --protocol "$P3" --pool "$pool" --seeds 6-10 2>&1 | tee -a runs/logs/part3_test.log
   done
+  echo "== part 3: plain training given the same extra computing as TA-WSP + track record =="
+  $T matched --config "$C3" --reference tawsp_fb --seeds 6-10 2>&1 | tee -a runs/logs/part3_test.log
   $T report --config "$C3"
 fi
 echo "== done: $STAGES =="

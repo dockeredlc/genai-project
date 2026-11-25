@@ -142,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     _common(p)
     p.add_argument("--pools", nargs="+", required=True, help="pool directories holding seed_*/summary.json, e.g. runs/wt2_main/shared/llm")
     p.add_argument("--runs", nargs="*", default=[], help="study directories whose tawsp and adamw runs give the full-run line")
+    p.add_argument("--lab", default=None, help="a finished study directory whose results go in as 'what the lab has measured'")
     p.add_argument("--out", required=True, help="where to write the notebook (a text file)")
 
     p = sub.add_parser("generations", help="secondary diagnostics: fixed-prompt generations and repetition rates")
@@ -293,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "notebook":
         from .notebook import build_notebook
 
-        text = build_notebook(args.pools, args.runs, rho=cfg.edit.rho, horizon=cfg.edit.horizon)
+        text = build_notebook(args.pools, args.runs, rho=cfg.edit.rho, horizon=cfg.edit.horizon, lab_dir=args.lab)
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(text)
         print(text)

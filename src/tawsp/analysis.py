@@ -72,6 +72,7 @@ PAIRWISE = [
     ("jump_lookahead", "jump_immediate"),
     ("tawsp_fb", "tawsp"),  # Part 3: does the track record help?
     ("tawsp_fb", "jump_lookahead"),
+    ("tawsp_fb", "adamw_matched_tawsp_fb_seconds"),  # more than just extra training?
 ]
 
 
