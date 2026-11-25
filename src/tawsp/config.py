@@ -183,6 +183,25 @@ class StudyConfig:
 
 
 @dataclass
+class SteerConfig:
+    """Part 3 (steering, no judge). Every ``every`` updates the editor makes at most one push, which is always kept:
+    no candidates trained side by side, no copies, no going back. ``every = 0`` (the default) switches it off, and then
+    the section is left out of the recipe fingerprint, so every earlier recipe is unchanged."""
+
+    every: int = 0  # updates between scheduled rounds (e.g. 250 -> rounds at 250, 500, ..., 1750)
+    attempts: int = 3  # submission attempts per round; the first valid one is the push and ends the round
+    path_every: int = 100  # the editor's view of the weight path: stretches of this many updates
+    # The watcher (Claude only): alarm_after updates after each push it compares the training loss (the mean over the
+    # last train.log_every updates) with the same mean right before the push. If it is higher by more than
+    # alarm_margin (nats), the editor gets an extra round there. alarm_margin = 0 switches the watcher off.
+    # Why a level and not a trend: the training loss drops sharply at every new pass over the data (about every 292
+    # updates here) and creeps up in between, so extrapolating a trend raises false alarms. On 8 plain AdamW runs
+    # (seeds 1-5, 101-103) the loss 100 updates later was never more than 0.067 above the earlier value.
+    alarm_after: int = 100
+    alarm_margin: float = 0.0
+
+
+@dataclass
 class Config:
     data: DataConfig = field(default_factory=DataConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -191,6 +210,7 @@ class Config:
     edit: EditConfig = field(default_factory=EditConfig)
     editor: EditorConfig = field(default_factory=EditorConfig)
     study: StudyConfig = field(default_factory=StudyConfig)
+    steer: SteerConfig = field(default_factory=SteerConfig)
 
     # ------------------------------------------------------------------ helpers
     def to_dict(self) -> dict[str, Any]:
@@ -227,6 +247,8 @@ class Config:
             d["editor"].pop("movement_example")
         if d.get("editor", {}).get("submissions") == "optional":  # likewise
             d["editor"].pop("submissions")
+        if not (d.get("steer") or {}).get("every"):  # likewise: steering off (every recipe before Part 3)
+            d.pop("steer", None)
         if "editor" in d and not d["editor"].get("notebook"):  # likewise: no notebook
             d["editor"].pop("notebook", None)
         elif "editor" in d:  # the notebook's exact text is part of the recipe, so a frozen notebook cannot change
@@ -333,6 +355,13 @@ CONDITIONS: dict[str, dict[str, Any]] = {
     # Part 3 (after the core runs; reported as a follow-up): TA-WSP whose editor also reads its own track record,
     # editor.notebook, built from earlier edits that were each trained to the end of training.
     "tawsp_fb": {"proposer": "llm_fb", "horizon": "lookahead", "desc": "TA-WSP with the feedback notebook (Part 3)."},
+    # Part 3 (steering; reported as a follow-up): no judge. Every steer.every updates one push, always kept.
+    # The rule pushes each editable matrix along its movement since the previous round, at the cap (edit.rho);
+    # Claude makes one push of its own design, or passes, seeing the weight path and its training-loss curve.
+    "rule_steer": {"proposer": "jump", "horizon": None, "steer": True,
+                   "desc": "Jump rule, one push every steer.every updates, always kept (Part 3)."},
+    "claude_steer": {"proposer": "llm_steer", "horizon": None, "steer": True, "watcher": True,
+                     "desc": "Claude, one push or a pass every steer.every updates, always kept, with the watcher (Part 3)."},
     "random_immediate": {
         "proposer": "random",
         "horizon": 0,

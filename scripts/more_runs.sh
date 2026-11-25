@@ -7,12 +7,15 @@
 #   full      core runs, part 2: the same study at full scale (configs/wt103_full.json: WikiText-103,
 #             14,000 updates, lr 2e-4; seeds 1-3; jump and LLM pools), frozen first in
 #             protocol/frozen_protocol_wt103.json                                         (~1 week; resumable)
-#   part3_learn  Part 3, step 1: the learning loop on practice seeds 201-204. Claude edits once per seed with its
-#             track record (editor.notebook); each edit is trained to the end next to no edit and a same-size
-#             random twin; the record is rebuilt after every seed                  (~2 h, 4 Claude rounds)
-#   part3_test   Part 3, step 2: lock the record and the settings (protocol/frozen_protocol_part3.json), then
-#             test once on fresh seeds 6-10: AdamW, jump + lookahead, TA-WSP without and with the record,
-#             Experiment B pools llm and llm_fb, and equal-compute AdamW           (~8 h, 40 Claude rounds)
+#   part3_ceiling   Part 3, step 1: how much room is there? The jump rule alone (no Claude) on practice seeds 201-204:
+#             a push every 500, 250 or 100 updates at caps of 10, 20, 40 and 100%, always kept, against plain
+#             AdamW. Writes runs/wt2_part3_ceiling/ceiling_report.md; then we look together  (~5.5 h; resumable)
+#   part3_practice  Part 3, step 2: Claude on practice seeds 201-204 with the cap and rhythm in configs/wt2_part3.json
+#             (picked from step 1), against plain AdamW and the rule from step 1; used to tune the alarm level and
+#             the wording. After a change, run it again under a new name: PRACTICE_NAME=wt2_part3_practice_v2
+#                                                                   (~1-1.5 h, about 7 Claude rounds per seed)
+#   part3_test      Part 3, step 3: lock every setting (protocol/frozen_protocol_part3.json), then test once on fresh
+#             seeds 6-10: plain AdamW, the jump rule and Claude                (~2.5 h, about 35 Claude rounds)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 T=".venv/bin/tawsp"
@@ -43,40 +46,34 @@ if has full; then
   $T matched --config "$C2" --reference tawsp --seeds 1-3
   $T report --config "$C2"
 fi
-if has part3_learn; then
-  # Part 3, step 1: practice seeds only (never evaluation seeds). Resumable: finished seeds are skipped.
-  C3="${PART3_CFG:-configs/wt2_part3.json}"; L3="runs/wt2_part3_learn"; NB="$L3/notebook.md"
+if has part3_ceiling; then
+  # Part 3, step 1: practice seeds only; the rule has no watcher and needs no Claude. Finished runs are reused.
+  C3="${PART3_CFG:-configs/wt2_part3.json}"
   [[ -e "$P" ]] || { echo "part 1 must be frozen first" >&2; exit 1; }
-  ls runs/wt2_main/shared/llm/seed_*/summary.json >/dev/null 2>&1 || { echo "part 1's Experiment B with Claude must be done first" >&2; exit 1; }
-  NBARGS=(--config "$C3" --pools runs/wt2_main/shared/llm "$L3/shared/llm_fb" --runs runs/wt2_main --lab runs/wt2_main --out "$NB")
-  $T notebook "${NBARGS[@]}" > /dev/null
-  for s in ${PART3_SEEDS:-201 202 203 204}; do
-    if [[ -e "$L3/shared/llm_fb/seed_$s/summary.json" ]]; then continue; fi
-    echo "== part 3 learning loop: practice seed $s; Claude reads its track record ($(grep -c '^- Seed' "$NB") edits so far) =="
-    $T shared --config "$C3" --set study.name=wt2_part3_learn --set editor.notebook="$NB" --pool llm_fb --seeds "$s" 2>&1 | tee -a runs/logs/part3_learn.log
-    $T notebook "${NBARGS[@]}" > /dev/null
-  done
-  echo "== part 3: the track record Claude will be tested with: $NB ($(grep -c '^- Seed' "$NB") edits) =="
+  echo "== part 3, step 1: the jump rule alone at 4 caps x 3 rhythms on practice seeds 201-204 =="
+  $T steer-ceiling --config "$C3" --set study.name=wt2_part3_ceiling --seeds 201-204 2>&1 | tee -a runs/logs/part3_ceiling.log
+fi
+if has part3_practice; then
+  # Part 3, step 2: Claude on practice seeds; plain AdamW and the rule at the same cap and rhythm come from step 1.
+  C3="${PART3_CFG:-configs/wt2_part3.json}"; PN="${PRACTICE_NAME:-wt2_part3_practice}"
+  [[ -e runs/wt2_part3_ceiling/ceiling_report.json ]] || { echo "run step 1 first (STAGES=part3_ceiling)" >&2; exit 1; }
+  COMBO=$(.venv/bin/python -c 'import sys; from tawsp.config import Config; from tawsp.experiments import ceiling_combo_name as n; c = Config.load(sys.argv[1], []); print(n(c.edit.rho, c.steer.every))' "$C3")
+  [[ -d "runs/wt2_part3_ceiling/combos/$COMBO/rule_steer" ]] || { echo "step 1 has no rule runs for $COMBO (the cap and rhythm in $C3)" >&2; exit 1; }
+  echo "== part 3, step 2: Claude on practice seeds 201-204 ($COMBO; study $PN) =="
+  $T study --config "$C3" --set study.name="$PN" --seeds 201-204 --conditions claude_steer 2>&1 | tee -a runs/logs/part3_practice.log
+  $T steer-report --config "$C3" --runs "runs/$PN" --adamw-root runs/wt2_part3_ceiling --rule-root "runs/wt2_part3_ceiling/combos/$COMBO" 2>&1 | tee -a runs/logs/part3_practice.log
 fi
 if has part3_test; then
-  # Part 3, step 2: lock the record, then test once on fresh evaluation seeds 6-10.
-  C3="${PART3_CFG:-configs/wt2_part3.json}"; P3="protocol/frozen_protocol_part3.json"; NBF="protocol/part3_notebook.md"
+  # Part 3, step 3: lock every setting first, then test once on fresh evaluation seeds 6-10.
+  C3="${PART3_CFG:-configs/wt2_part3.json}"; P3="protocol/frozen_protocol_part3.json"
   [[ -e "$P" ]] || { echo "part 1 must be frozen first" >&2; exit 1; }
   if [[ ! -e "$P3" ]]; then
-    [[ -e runs/wt2_part3_learn/notebook.md ]] || { echo "run the learning loop first (STAGES=part3_learn)" >&2; exit 1; }
-    echo "== part 3: lock the track record and the settings before any test run =="
-    cp runs/wt2_part3_learn/notebook.md "$NBF"
-    $T freeze --config "$C3" --out "$P3" --notes "${NOTES:-Part 3: the track record from the learning loop on practice seeds 201-204, fixed before any run on seeds 6-10.}"
-    git add "$P3" "$NBF" && git commit -q -m "Freeze Part 3 (Claude with its track record)" -- "$P3" "$NBF" && git push -q || echo "(commit and push $P3 and $NBF by hand)"
+    echo "== part 3: lock the settings, the instructions and the measuring rule before any test run =="
+    $T freeze --config "$C3" --out "$P3" --notes "${NOTES:-Part 3 (Claude steering, no judge): settings from step 1 (the rule alone) and step 2 (Claude on practice seeds 201-204), fixed before any run on seeds 6-10.}"
+    git add "$P3" "$C3" && git commit -q -m "Freeze Part 3 (steering)" -- "$P3" "$C3" && git push -q || echo "(commit and push $P3 by hand)"
   fi
-  echo "== part 3: full runs on seeds 6-10 =="
-  $T study --config "$C3" --protocol "$P3" --seeds 6-10 --conditions adamw,jump_lookahead,tawsp,tawsp_fb 2>&1 | tee -a runs/logs/part3_test.log
-  echo "== part 3: Experiment B on seeds 6-10, Claude with and without its track record =="
-  for pool in llm_fb llm; do
-    $T shared --config "$C3" --protocol "$P3" --pool "$pool" --seeds 6-10 2>&1 | tee -a runs/logs/part3_test.log
-  done
-  echo "== part 3: plain training given the same extra computing as TA-WSP + track record =="
-  $T matched --config "$C3" --reference tawsp_fb --seeds 6-10 2>&1 | tee -a runs/logs/part3_test.log
-  $T report --config "$C3"
+  echo "== part 3: plain AdamW, the jump rule and Claude on seeds 6-10 =="
+  $T study --config "$C3" --protocol "$P3" --seeds 6-10 --conditions adamw,rule_steer,claude_steer 2>&1 | tee -a runs/logs/part3_test.log
+  $T steer-report --config "$C3" 2>&1 | tee -a runs/logs/part3_test.log
 fi
 echo "== done: $STAGES =="

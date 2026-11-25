@@ -41,6 +41,13 @@ class RoundContext:
     # W_now - anchor_weights, "how each matrix moved since the last round". None: not available.
     anchor_step: int | None = None
     anchor_weights: dict[str, np.ndarray] | None = None
+    # Part 3 (steering, no judge): one push or a pass, always kept. ``path`` maps earlier steps (multiples of
+    # train.log_every) to the run's editable weights there, taken after any push at that step; ``alarm`` is set when the
+    # watcher called this round; ``watcher`` says whether the watcher is on in this run.
+    steer: bool = False
+    path: dict[int, dict[str, np.ndarray]] | None = None
+    alarm: dict[str, Any] | None = None
+    watcher: bool = False
 
 
 @dataclass
@@ -196,6 +203,7 @@ def trajectory_patches(
     W_prev: dict[str, np.ndarray],
     step: int,
     source: str = "trajectory",
+    magnitudes: list[float] | None = None,
 ) -> list[Patch]:
     """'Jump along the path': extrapolate the recent training trajectory W_now - W_prev.
 
@@ -216,7 +224,7 @@ def trajectory_patches(
         captured[n] = float(np.linalg.norm(D) ** 2 / max(np.linalg.norm(move[n]) ** 2, 1e-30))
         unit[n] = D / max(np.linalg.norm(D), 1e-30)
     patches = []
-    for k, frac in enumerate(e.magnitudes[: e.max_candidates]):
+    for k, frac in enumerate(e.magnitudes[: e.max_candidates] if magnitudes is None else magnitudes):
         edits = []
         for n in top:
             D = unit[n] * (frac * e.rho * np.linalg.norm(W_now[n]) * (1 - 1e-12))
@@ -234,7 +242,8 @@ class JumpProposer(Proposer):
     dW is proportional to W_t - W_prev, where W_prev is the run's weights as kept at
     the previous round (after its winning edit), or at initialization for the first
     round (``RoundContext.anchor_weights``). Candidates use the magnitude presets, like
-    the random and gradient controls. No extra student compute.
+    the random and gradient controls. No extra student compute. In a steering round
+    (Part 3, no judge) it makes one push, at the full cap.
     """
 
     name = "jump"
@@ -243,7 +252,8 @@ class JumpProposer(Proposer):
         if ctx.anchor_weights is None:
             raise RuntimeError("the jump baseline needs the previous round's weights (RoundContext.anchor_weights)")
         W = current_weights(ctx.trainer.model)
-        patches = trajectory_patches(ctx.cfg, W, ctx.anchor_weights, ctx.step, source="jump")
+        patches = trajectory_patches(ctx.cfg, W, ctx.anchor_weights, ctx.step, source="jump",
+                                     magnitudes=[1.0] if ctx.steer else None)
         lag = None if ctx.anchor_step is None else ctx.step - ctx.anchor_step
         for p in patches:
             p.meta["anchor_step"] = ctx.anchor_step
@@ -354,7 +364,8 @@ class EditorProposer(Proposer):
         live.emit("round_start", backend=self.backend, model=ecfg.model if self.is_llm else None,
                   effort=ecfg.effort if self.is_llm else None, step=ctx.step, round_index=ctx.round_index,
                   rounds_total=ctx.rounds_total, horizon=ctx.horizon, seed=ctx.trainer.seed, tag=ctx.tag,
-                  total_steps=ctx.cfg.train.total_steps, rho=ctx.cfg.edit.rho, budgets=ws.budget_status())
+                  total_steps=ctx.cfg.train.total_steps, rho=ctx.cfg.edit.rho, budgets=ws.budget_status(),
+                  **({"steer": True, "alarm": ctx.alarm, "every": ctx.cfg.steer.every} if ctx.steer else {}))
         t0 = time.perf_counter()
         try:
             out = self.editor.run_round(ws, ctx.archive_dir)
@@ -364,12 +375,12 @@ class EditorProposer(Proposer):
             raise
         wall = time.perf_counter() - t0
         live.emit("round_end", stop=out.get("stop"), wall_seconds=round(wall, 2), cost=out.get("cost", {}),
-                  candidates=len(ws.candidates))
+                  candidates=len(ws.candidates), **({"steer": True} if ctx.steer else {}))
         cost = {
             "editor_wall_seconds": wall,
             "inspection_calls_used": ctx.cfg.edit.inspection_budget - ws.inspection_left,
             "probe_batches_used": ctx.cfg.edit.probe_budget - ws.probe_left,
-            "attempts_used": ctx.cfg.edit.max_candidates - ws.attempts_left,
+            "attempts_used": (ctx.cfg.steer.attempts if ctx.steer else ctx.cfg.edit.max_candidates) - ws.attempts_left,
             **out.get("cost", {}),
         }
         ctx.trainer.ledger.add_editor(
@@ -403,7 +414,11 @@ def make_proposer(kind: str | None, cfg: Config, seed: int | None = None, condit
                 raise ValueError("editor.backend=replay needs editor.replay_dir (may use {seed} / {condition})")
             return ReplayProposer(cfg.editor.replay_dir.format(seed=seed, condition=condition))
         return EditorProposer(cfg.editor.backend, cfg)
-    if kind == "llm_fb":  # Part 3: the same editor, plus its track record (editor.notebook)
+    if kind == "llm_steer":  # Part 3 (steering): the same editor; the round context switches it to one push or a pass
+        if cfg.editor.backend == "replay":
+            raise ValueError("steering rounds cannot be replayed from an archive")
+        return EditorProposer(cfg.editor.backend, cfg)
+    if kind == "llm_fb":  # the parked notebook variant: the same editor, plus its track record (editor.notebook)
         if not cfg.editor.notebook or not Path(cfg.editor.notebook).exists():
             raise ValueError(f"the llm_fb editor needs editor.notebook, a text file (got {cfg.editor.notebook!r})")
         return EditorProposer(cfg.editor.backend, cfg, notebook=Path(cfg.editor.notebook).read_text())

@@ -31,7 +31,7 @@ from .data import Corpus, prepare_corpus
 from .evaluate import evaluate
 from .patches import Patch, apply_patch, check_patch, current_weights, load_patches, save_patches, verify_applied_difference
 from .proposers import RoundContext, make_proposer, svd_randomize
-from .selection import KEPT_WEIGHTS_KEY, _significance, history_entry, run_round, select_index
+from .selection import KEPT_WEIGHTS_KEY, _significance, history_entry, run_round, select_index, steer_history_entry, steer_round
 from .trainer import Trainer, TrainState, states_equal
 from .utils import (
     append_jsonl,
@@ -81,6 +81,11 @@ def _check_protocol(cfg: Config, protocol: dict[str, Any] | None) -> dict[str, A
         problems.append("editor tool specs differ from the frozen protocol")
     if "language_reference_sha256" in protocol and sha256_text(LANGUAGE_REFERENCE) != protocol["language_reference_sha256"]:
         problems.append("editor expression-language reference differs from the frozen protocol")
+    if "steer_sha256" in protocol:  # Part 3's lock: the steering editor's instructions, round notes and path tool
+        from .editor.prompts import steer_fingerprint
+
+        if steer_fingerprint() != protocol["steer_sha256"]:
+            problems.append("the steering editor's instructions, round notes or path tool differ from the frozen protocol")
     frozen_editor = protocol.get("editor") or {}
     if cfg.editor.backend == "codex" and "codex_image" in frozen_editor:
         if cfg.editor.codex_image != frozen_editor["codex_image"]:
@@ -215,7 +220,18 @@ def run_policy(
                 f"on held-out text (lower is better) · {mmss(row['wall_seconds'])} so far{left}")
         return row
 
-    rounds = sorted(r for r in cfg.edit.rounds if 0 < r < T) if proposer is not None else []
+    # Part 3 (steering): one push or a pass every steer.every updates, always kept; the watcher may add rounds.
+    steer = bool(CONDITIONS[condition].get("steer"))
+    sc = cfg.steer
+    watcher = steer and bool(CONDITIONS[condition].get("watcher")) and sc.alarm_margin > 0
+    if steer:
+        check_steer_config(cfg)
+        rounds = list(range(sc.every, T, sc.every))
+    else:
+        rounds = sorted(r for r in cfg.edit.rounds if 0 < r < T) if proposer is not None else []
+    path: dict[int, dict[str, np.ndarray]] = {}  # steering: the run's editable weights every train.log_every updates
+    watch: dict[int, int] = {}  # steering: update at which to check -> the push it checks
+    watch_log: list[dict[str, Any]] = []
     # movement anchor: editable weights as kept at the previous round (initialization before the first)
     anchor_step: int | None = None
     anchor_weights: dict[str, np.ndarray] | None = None
@@ -225,11 +241,13 @@ def run_policy(
         history = list(resume["history"])
         round_records = list(resume["round_records"])
         anchor_step, anchor_weights = resume.get("anchor_step"), resume.get("anchor_weights")
+        path, watch, watch_log = dict(resume.get("weight_path") or {}), dict(resume.get("watch") or {}), list(resume.get("watch_log") or [])
         rows = read_jsonl(metrics_path)[: int(resume["n_metrics_rows"])]
         metrics_path.write_text("".join(json.dumps(r) + "\n" for r in rows))
         n_rows = len(rows)
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        for t_ in pending:
+        failed_steps = list(pending) + [t_ for t_ in watch if steer]  # steering: a round the watcher called may have failed
+        for t_ in failed_steps:
             d = run_dir / "rounds" / f"step_{t_}"
             if d.exists():
                 (run_dir / "rounds" / "_failed").mkdir(parents=True, exist_ok=True)
@@ -245,10 +263,66 @@ def run_policy(
             anchor_step, anchor_weights = trainer.step, current_weights(trainer.model)
     save_snaps = condition in cfg.train.snapshot_conditions
     while trainer.step < T:
-        while pending and pending[0] < trainer.step:  # a lookahead jumped past a round step
+        if steer:  # Part 3: no judge, so nothing here moves the run forward but training itself
+            s = trainer.step
+            sched = bool(pending) and pending[0] == s
+            check = watch_check(trainer.train_log, watch[s], s, sc.alarm_margin) if s in watch else None
+            alarm = check if check is not None and check["alarm"] else None
+            if sched or alarm is not None:
+                _save_resume(
+                    resume_path,
+                    state=trainer.snapshot("cpu").__dict__,
+                    ledger=ledger.to_dict(),
+                    history=history,
+                    round_records=round_records,
+                    pending=list(pending),
+                    n_metrics_rows=n_rows,
+                    wall_seconds=time.time() - t_start,
+                    config_hash=cfg.hash(),
+                    protocol_hash=prot.get("protocol_hash"),
+                    anchor_step=anchor_step,
+                    anchor_weights=anchor_weights,
+                    weight_path=path,
+                    watch=watch,
+                    watch_log=watch_log,
+                )
+            if check is not None:
+                watch.pop(s)
+                watch_log.append(check)
+                if verbose and check["rise"] is not None:
+                    say("watcher", f"update {s}: training loss {check['measured']:.4f}, {check['rise']:+.4f} since the push at "
+                                   f"update {check['push_step']}" + (f": above the alarm level {sc.alarm_margin:g}, extra round"
+                                   if alarm is not None else f" (alarm level {sc.alarm_margin:g}): fine"))
+            if sched:
+                pending.pop(0)
+            if sched or alarm is not None:
+                assert proposer is not None
+                kind = "scheduled" if sched else "alarm"
+                if verbose:
+                    say(f"{cond_name(condition)} · seed {seed}",
+                        (f"push round {rounds.index(s) + 1} of {len(rounds)}" if sched else "extra round (watcher)")
+                        + f" at update {s:,}: {proposer.name} pushes or passes; a push is kept, with no judge and no undo")
+                rec = steer_round(
+                    trainer, proposer, cfg, len(round_records), len(rounds), history, kind=kind,
+                    alarm=None if alarm is None else {**alarm, "kind": kind}, path=path, watcher=watcher,
+                    archive_dir=run_dir / "rounds" / f"step_{s}", tag=condition,
+                    anchor_step=anchor_step, anchor_weights=anchor_weights,
+                )
+                anchor_step, anchor_weights = s, rec.pop(KEPT_WEIGHTS_KEY)
+                history.append(steer_history_entry(rec))
+                round_records.append(_compact_steer_round(rec))
+                if rec["pushed"]:
+                    log_eval("post_round")
+                    if watcher and s + sc.alarm_after < T:
+                        watch[s + sc.alarm_after] = s
+            if s % cfg.train.log_every == 0 and s not in path:  # taken after any push at s
+                path[s] = {n: w.astype(np.float32) for n, w in current_weights(trainer.model).items()}
+                for old in [k for k in path if k < s - 6 * sc.path_every]:
+                    del path[old]
+        while not steer and pending and pending[0] < trainer.step:  # a lookahead jumped past a round step
             skipped = pending.pop(0)
             round_records.append({"step": skipped, "skipped": True})
-        if pending and trainer.step == pending[0]:
+        if not steer and pending and trainer.step == pending[0]:
             t = pending[0]
             assert proposer is not None and horizon is not None
             if t + horizon > T:
@@ -320,13 +394,66 @@ def run_policy(
         "ledger": ledger.to_dict(),
         "wall_seconds": time.time() - t_start,
     }
+    if steer:
+        summary["steer"] = {
+            "every": sc.every,
+            "rho": cfg.edit.rho,
+            "watcher": watcher,
+            "alarm_after": sc.alarm_after,
+            "alarm_margin": sc.alarm_margin,
+            "rounds": executed,
+            "scheduled_rounds": sum(1 for r in round_records if r.get("kind") == "scheduled"),
+            "extra_rounds": sum(1 for r in round_records if r.get("kind") == "alarm"),
+            "pushes": accepted,
+            "passes": executed - accepted,
+            "push_steps": [r["step"] for r in round_records if r.get("pushed")],
+            "watch_checks": watch_log,
+            "alarms": sum(1 for c in watch_log if c.get("alarm")),
+        }
     write_json(run_dir / "summary.json", summary)
     resume_path.unlink(missing_ok=True)
     if verbose:
         say(f"{cond_name(condition)} · seed {seed}",
             f"FINISHED in {mmss(summary['wall_seconds'])} · final perplexity {summary['final']['audit_ppl']:.2f} on the audit text "
-            f"(lower is better)" + (f" · an edit was kept in {accepted} of {executed} rounds" if executed else ""))
+            f"(lower is better)" + ((f" · pushed in {accepted} of {executed} rounds" if steer else
+                                     f" · an edit was kept in {accepted} of {executed} rounds") if executed else ""))
     return summary
+
+
+def check_steer_config(cfg: Config) -> None:
+    sc, le = cfg.steer, cfg.train.log_every
+    problems = []
+    if sc.every <= 0:
+        problems.append("steer.every must be > 0 for a steering condition")
+    for k in ("every", "path_every", "alarm_after"):
+        v = getattr(sc, k)
+        if v <= 0 or v % le:
+            problems.append(f"steer.{k} = {v} must be a positive multiple of train.log_every = {le}")
+    if sc.attempts < 1:
+        problems.append("steer.attempts must be >= 1")
+    if problems:
+        raise ValueError("; ".join(problems))
+
+
+def watch_check(train_log: list[dict[str, Any]], push_step: int, step: int, margin: float) -> dict[str, Any]:
+    """The watcher (Part 3): the training loss at ``step`` (the mean over the last train.log_every updates) against the
+    same mean right before the push at ``push_step``. Training loss only; an alarm when it rose by more than margin."""
+    by = {int(e["step"]): float(e["loss"]) for e in train_log}
+    before, now = by.get(int(push_step)), by.get(int(step))
+    out: dict[str, Any] = {"push_step": int(push_step), "step": int(step), "after": int(step) - int(push_step),
+                           "before": before, "measured": now, "margin": float(margin)}
+    if before is None or now is None:
+        return {**out, "rise": None, "alarm": False}
+    return {**out, "rise": now - before, "alarm": bool(now - before > margin)}
+
+
+def _compact_steer_round(rec: dict[str, Any]) -> dict[str, Any]:
+    keys = ("step", "kind", "proposer", "pushed", "accepted_edit", "matrices", "share_of_cap", "max_share_of_cap",
+            "mean_share_of_cap", "rationale", "n_submitted", "rejected_by_harness", "verify_problems", "alarm",
+            "train_loss_before", "proposal_cost")
+    out = {k: rec.get(k) for k in keys}
+    out["editor_stop"] = (rec.get("proposal_info") or {}).get("stop")
+    return out
 
 
 def _compact_round(rec: dict[str, Any]) -> dict[str, Any]:
@@ -381,6 +508,77 @@ def run_study(
             "re-run the same command to resume them: " + "; ".join(f"{f['condition']}/seed {f['seed']}" for f in failures)
         )
     return out
+
+
+# ----------------------------------------------------------------------------- Part 3, step 1 (the rule alone)
+
+
+def ceiling_combo_name(rho: float, every: int) -> str:
+    return f"cap{rho * 100:g}_every{every}"
+
+
+def run_steer_ceiling(
+    cfg: Config,
+    seeds: list[int],
+    caps: list[float],
+    everies: list[int],
+    *,
+    out_root: str | Path | None = None,
+    corpus: Corpus | None = None,
+    device: torch.device | str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Part 3, step 1: how much room is there? Plain AdamW once per seed, then the jump rule (one push every ``every``
+    updates at the full cap, always kept) for every (cap, rhythm), on practice seeds only. A run whose training loss
+    stops being finite is recorded as diverged (``diverged.json``) and not retried. Resumable: finished runs are
+    reused. Writes ``ceiling_report.json`` / ``.md`` in the study folder."""
+    import traceback
+
+    from .steer_report import ceiling_markdown, ceiling_report
+
+    sealed = sorted(set(seeds) & set(cfg.study.eval_seeds))
+    if sealed:
+        raise ValueError(f"the ceiling check runs on practice seeds only; {sealed} are evaluation seeds")
+    base = study_root(cfg, out_root)
+    corpus, dev = _setup(cfg, corpus, device)
+    failures: list[str] = []
+
+    def one(c: Config, cond: str, seed: int, root: Path) -> None:
+        d = run_dir_for(c, cond, seed, root)
+        if (d / "diverged.json").exists() and not force:
+            return
+        try:
+            run_policy(c, cond, seed, out_root=root, corpus=corpus, device=dev, force=force)
+        except FloatingPointError as e:
+            write_json(d / "diverged.json", {"condition": cond, "seed": seed, "error": str(e), "config_hash": c.hash()})
+            say(f"{cond_name(cond)} · seed {seed}", f"DIVERGED: {e}")
+        except Exception as e:  # noqa: BLE001 - one run's failure must not cost the others
+            failures.append(f"{c.study.name}/{cond}/seed {seed}: {type(e).__name__}: {e}")
+            append_jsonl(base / "failures.jsonl", {"run": failures[-1], "traceback": traceback.format_exc()})
+            print(f"[FAILED] {failures[-1]}", flush=True)
+
+    # Plain AdamW does not depend on the edit cap or the push rhythm. Both are pinned for its runs, so that setting
+    # the chosen values in the config file after this step does not orphan these runs (the recipe hash covers them).
+    c0 = cfg.copy()
+    c0.edit.rho, c0.steer.every = 0.1, 0
+    for seed in seeds:
+        one(c0, "adamw", seed, base.parent)
+    combos: dict[str, Path] = {}
+    for every in everies:
+        for rho in caps:
+            c = cfg.copy()
+            c.edit.rho, c.steer.every = float(rho), int(every)
+            c.steer.alarm_margin = 0.0  # the rule has no watcher
+            c.study.name = ceiling_combo_name(rho, every)
+            combos[c.study.name] = base / "combos" / c.study.name
+            for seed in seeds:
+                one(c, "rule_steer", seed, base / "combos")
+    rep = ceiling_report(base, combos)
+    write_json(base / "ceiling_report.json", rep)
+    (base / "ceiling_report.md").write_text(ceiling_markdown(rep))
+    if failures:
+        raise RuntimeError(f"{len(failures)} run(s) failed; re-run the same command to resume them: " + "; ".join(failures))
+    return rep
 
 
 # ----------------------------------------------------------------------------- Experiment B
@@ -781,7 +979,7 @@ def run_compute_matched(
 
 
 def freeze_protocol(cfg: Config, path: str | Path, notes: str = "", force: bool = False) -> dict[str, Any]:
-    from .editor.prompts import PROMPT_VERSION, SYSTEM_TEMPLATE
+    from .editor.prompts import PROMPT_VERSION, SYSTEM_TEMPLATE, steer_fingerprint
     from .editor.workspace import TOOL_SPECS
     from .expr import LANGUAGE_REFERENCE
     from .utils import sha256_json, sha256_text
@@ -812,6 +1010,7 @@ def freeze_protocol(cfg: Config, path: str | Path, notes: str = "", force: bool 
         "system_template_sha256": sha256_text(SYSTEM_TEMPLATE),
         "language_reference_sha256": sha256_text(LANGUAGE_REFERENCE),
         "tool_specs_sha256": sha256_json(TOOL_SPECS),
+        **({"steer_sha256": steer_fingerprint()} if cfg.steer.every > 0 else {}),
         "data_fingerprint": corpus.manifest.get("fingerprint"),
         "editor": editor,
         "conditions": {c: CONDITIONS[c]["desc"] for c in CONDITIONS},

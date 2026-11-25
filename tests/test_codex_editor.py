@@ -213,6 +213,7 @@ def test_new_editor_fields_keep_existing_recipe_hashes():
     for k in ("codex_image", "codex_extra_args", "codex_volume", "codex_timeout_s", "docker_bin",
               "codex_bridge_bind", "codex_bridge_host", "movement_example", "submissions", "notebook"):
         del d["editor"][k]
+    del d["steer"]  # Part 3's section, left out of the hash while steering is off
     for dotted in Config.NON_RECIPE:
         section, _, key = dotted.partition(".")
         d[section].pop(key, None)

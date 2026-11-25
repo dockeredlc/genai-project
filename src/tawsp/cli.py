@@ -135,6 +135,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-stop", action="store_true", help="keep training after reaching the target")
     p.add_argument("--force", action="store_true")
 
+    p = sub.add_parser("steer-ceiling", help="Part 3, step 1: the jump rule alone at several caps and rhythms (practice seeds)")
+    _common(p)
+    p.add_argument("--seeds", default="201-204")
+    p.add_argument("--caps", default="0.1,0.2,0.4,1.0", help="edit caps rho (fractions of each matrix's norm)")
+    p.add_argument("--every", default="500,250,100", help="updates between pushes")
+    p.add_argument("--force", action="store_true")
+
+    p = sub.add_parser("steer-report", help="Part 3: updates sooner than plain AdamW, final scores, compute, pushes and alarms")
+    _common(p)
+    p.add_argument("--runs", default=None, help="study folder (default: the config's)")
+    p.add_argument("--adamw-root", default=None, help="study folder holding the plain AdamW runs, if not the same one")
+    p.add_argument("--rule-root", default=None, help="study folder holding the jump-rule runs, if not the same one")
+
     p = sub.add_parser("report", help="aggregate a study directory into report.json / report.md")
     _common(p)
 
@@ -284,6 +297,22 @@ def main(argv: list[str] | None = None) -> int:
         for s in seeds:
             run_replication(rcfg, s, out_root=args.out_root, max_steps=args.max_steps, stop_at_target=not args.no_stop, force=args.force)
         _print(summarize_replication(rcfg, seeds, args.out_root))
+    elif args.cmd == "steer-ceiling":
+        from .experiments import run_steer_ceiling
+        from .steer_report import ceiling_markdown
+
+        rep = run_steer_ceiling(cfg, parse_seed_list(args.seeds), [float(x) for x in args.caps.split(",")],
+                                [int(x) for x in args.every.split(",")], out_root=args.out_root, force=args.force)
+        print(ceiling_markdown(rep))
+    elif args.cmd == "steer-report":
+        from .experiments import study_root
+        from .steer_report import steer_report, to_markdown
+
+        root = Path(args.runs) if args.runs else study_root(cfg, args.out_root)
+        rep = steer_report(root, args.adamw_root, args.rule_root)
+        write_json(root / "steer_report.json", rep)
+        (root / "steer_report.md").write_text(to_markdown(rep))
+        print(to_markdown(rep))
     elif args.cmd == "report":
         from .analysis import build_report
         from .experiments import study_root

@@ -21,7 +21,8 @@ NAMES = {"codex": "GPT", "claude_code": "Claude", "claude": "Claude"}
 COND_NAMES = {"adamw": "Plain AdamW", "adamw_matched_tawsp_seconds": "AdamW, equal compute", "immediate_wsp": "Immediate WSP (LLM)",
               "tawsp": "TA-WSP (LLM)", "random_lookahead": "Random + lookahead", "gradient_lookahead": "Gradient + lookahead",
               "jump_lookahead": "Jump + lookahead", "jump_immediate": "Jump + immediate", "random_immediate": "Random + immediate",
-              "scripted_lookahead": "Scripted + lookahead", "editor_check": "Live editor check"}
+              "scripted_lookahead": "Scripted + lookahead", "editor_check": "Live editor check",
+              "rule_steer": "Jump rule, pushes kept (Part 3)", "claude_steer": "Claude, pushes kept (Part 3)"}
 
 
 def cond_name(c: str) -> str:
@@ -51,16 +52,23 @@ def plural(n: Any, word: str, many: str | None = None) -> str:
     return f"{n} {word if n == 1 else (many or word + 's')}"
 
 
-def _budget_text(b: dict[str, Any] | None) -> str:
+def _budget_text(b: dict[str, Any] | None, steer: bool = False) -> str:
     if not b:
         return ""
     return (f"left: {plural(b.get('inspection_calls_left'), 'look')}, "
             f"{plural(b.get('probe_batches_left'), 'test batch', 'test batches')}, "
-            f"{plural(b.get('submissions_left'), 'suggestion')}")
+            f"{plural(b.get('submissions_left'), 'attempt' if steer else 'suggestion')}")
 
 
 def readable(kind: str, data: dict[str, Any], who: str = "editor") -> str | None:
     """The console line for a live event (None: nothing worth printing)."""
+    if kind == "round_start" and data.get("steer"):
+        b = data.get("budgets") or {}
+        model = f" {data.get('model')} ({data.get('effort')})" if data.get("model") else ""
+        return (f"{'extra round (watcher)' if data.get('alarm') else 'push round'} at update {data.get('step')} of "
+                f"{data.get('total_steps')}, seed {data.get('seed')} · editor: {who}{model} · one push or a pass · budget: "
+                f"{b.get('inspection_calls_left')} looks, {b.get('probe_batches_left')} test batches, "
+                f"{b.get('submissions_left')} attempts")
     if kind == "round_start":
         b = data.get("budgets") or {}
         model = f" {data.get('model')} ({data.get('effort')})" if data.get("model") else ""
@@ -88,6 +96,9 @@ def readable(kind: str, data: dict[str, Any], who: str = "editor") -> str | None
         if data.get("stop") == "error":
             return f"editor round FAILED after {mmss(data.get('wall_seconds') or 0)}: {_short(data.get('error'), 600)}"
         n = data.get("candidates")
+        if data.get("steer"):
+            return (f"editor finished ({data.get('stop')}) after {mmss(data.get('wall_seconds') or 0)}: "
+                    + ("a push, applied and kept (no judge)" if n else "a pass, training continues unchanged"))
         return (f"editor finished ({data.get('stop')}) after {mmss(data.get('wall_seconds') or 0)} with "
                 f"{n} suggestion{'' if n == 1 else 's'}; next: each one is judged against making no edit")
     return None

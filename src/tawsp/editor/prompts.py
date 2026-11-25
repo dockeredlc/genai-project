@@ -139,11 +139,63 @@ def movement_block(option: str, max_rank: int, d_model: int) -> str:
     return "\n- " + example + "\n- " + undo
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Part 3 (steering, no judge). Built from SYSTEM_TEMPLATE (which part 1's lock fingerprints and which stays unchanged)
+# by swapping only what differs: one push or a pass every steer.every updates, always kept; the goal stated as time.
+STEER_SWAPS: list[tuple[str, str]] = [
+    ("At a few fixed points during training you inspect the student and {propose_phrase} {max_candidates} alternative "
+     "edits to its weight matrices.",
+     "Every {steer_every} updates, training pauses and you may make one push: an edit to its weight matrices."),
+    ("What happens to your proposals: the harness compares every admissible candidate, and the option of making no "
+     "edit, on held-out text you never see, and keeps at most one. Training then resumes and continues with AdamW until "
+     "the final step T. The objective is a better *final* model at step T (lower held-out next-token loss). An edit that "
+     "looks good immediately but is erased, or turns harmful, after further training is not useful. {nothing_rule}",
+     "Your goal: this run will be compared with plain training on the same text, which trains for T = {total_steps} "
+     "updates without any edits. Success means reaching the quality that plain training reaches at its end (its "
+     "held-out next-token loss, which you never see) in as few updates as possible. There is no judge: every push you "
+     "make is applied to the run right away and kept. Nothing is tried first, there are no copies and there is no undo, "
+     "so a bad push stays until you correct it with a later push. Be careful; but passing every round cannot win either, "
+     "since only pushes that keep the run ahead can make it reach that quality sooner.{watcher_note}"),
+    ("It is not the held-out criterion and says nothing directly about the long-run effect.",
+     "It says nothing directly about the long-run effect."),
+    ("and {attempts} submissions (an invalid submission still uses one). Every tool result reports the remaining "
+     "budget. {round_end}",
+     "and {attempts} submission attempts. The first valid submission is your push: it is applied and ends the round; "
+     "an invalid one uses an attempt and changes nothing. Every tool result reports the remaining budget. To pass, call "
+     "finish_round without submitting."),
+    ("get_movement shows how each editable matrix moved since the previous round (since initialization before the first "
+     "round): M = W_now - W_prev, where W_prev is the student's weights as kept at that round. It describes the recent "
+     "training trajectory only and contains no held-out information.",
+     "get_movement shows how each editable matrix moved since the previous round (since initialization before the first "
+     "round): M = W_now - W_prev, where W_prev is the student's weights right after that round. get_path shows the finer "
+     "path: how far each matrix moved in each stretch of {path_every} updates and whether it keeps its direction, so you "
+     "can tell which parts move steadily and which zigzag or slow down. In factor expressions, R is the movement over the "
+     "latest stretch of {path_every} updates, with its thin SVD RU, RS, RVt. These describe the training trajectory only "
+     "and contain no held-out information."),
+    ("Give each submission a concise rationale (one to three sentences stating the hypothesis). {diversity_rule}",
+     "Give your push a concise rationale (one to three sentences saying what you expect it to do), so that later rounds "
+     "can check it against the training-loss curve."),
+]
+WATCHER_NOTE = (" A watcher also checks the training loss {after} updates after each push: if the mean training loss "
+                "over the last {log_every} updates is then higher than right before the push by more than {margin:g}, you "
+                "get an extra round at that point to correct it.")
+STEER_TEMPLATE = SYSTEM_TEMPLATE
+for _old, _new in STEER_SWAPS:
+    assert STEER_TEMPLATE.count(_old) == 1, _old[:60]
+    STEER_TEMPLATE = STEER_TEMPLATE.replace(_old, _new)
+
+
 def render_system_prompt(ws: "EditorWorkspace") -> str:
     c = ws.cfg
     hd = c.model.d_model // c.model.n_head
     rank_note, _ = _rank_texts(c.edit.max_rank, c.model.d_model)
-    text = SYSTEM_TEMPLATE.format(
+    steer = bool(getattr(ws, "steer", False))
+    text = (STEER_TEMPLATE if steer else SYSTEM_TEMPLATE).format(
+        steer_every=getattr(c.steer, "every", 0),
+        path_every=getattr(c.steer, "path_every", 0),
+        total_steps=c.train.total_steps,
+        watcher_note=WATCHER_NOTE.format(after=c.steer.alarm_after, margin=c.steer.alarm_margin, log_every=c.train.log_every)
+        if steer and getattr(ws, "watcher", False) else "",
         max_candidates=c.edit.max_candidates,
         n_layer=c.model.n_layer,
         d_model=c.model.d_model,
@@ -176,7 +228,77 @@ def render_system_prompt(ws: "EditorWorkspace") -> str:
     return text + ("\n\n" + notebook + "\n" if notebook else "")
 
 
+def _pct(x: float) -> str:
+    return f"{x * 100:.0f}%"
+
+
+def render_steer_brief(ws: "EditorWorkspace") -> str:
+    """Part 3's round notes: where training is, the whole training-loss curve with the pushes marked, earlier rounds."""
+    ctx = ws.round
+    T = ws.cfg.train.total_steps
+    every = int(ws.cfg.steer.every)
+    pushes = {int(h["step"]) for h in ctx.history or [] if h.get("pushed")}
+    curve = ", ".join(f"{e['step']}{'*' if int(e['step']) in pushes else ''}:{e['loss']:.4f}" for e in ws.diag["train_log"]) or "n/a"
+    lines = []
+    for h in ctx.history or []:
+        tag = " (extra round, called by the watcher)" if h.get("kind") == "alarm" else ""
+        if h.get("pushed"):
+            k = len(h.get("matrices") or [])
+            lines.append(f"- update {h['step']}{tag}: pushed {k} {'matrix' if k == 1 else 'matrices'}, the largest change "
+                         f"{_pct(h.get('max_share_of_cap') or 0.0)} of its cap"
+                         + (f" - your rationale: {h['rationale']}" if h.get("rationale") else ""))
+        else:
+            lines.append(f"- update {h['step']}{tag}: passed")
+    hist = "\n".join(lines) or "none (this is the first round)"
+    nxt = next((r for r in range(every, T, every) if r > ctx.step), None) if every else None
+    n_seq, per_update = int(ws.train_blocks.shape[0]), int(ws.sequences_per_update)
+    per_pass = n_seq / per_update
+    passes = ", ".join(str(round(k * per_pass)) for k in range(1, int((T - 1) // per_pass) + 1))
+    alarm = ""
+    a = getattr(ws, "alarm", None)
+    if a:
+        alarm = ((f"This is an extra round, called by the watcher. " if a.get("kind") != "scheduled" else
+                  f"The watcher also raised an alarm at this round. ")
+                 + f"Right before your push at update {a['push_step']}, the training loss (mean over the previous "
+                 f"{ws.cfg.train.log_every} updates) was {a['before']:.4f}; now, {a['after']} updates later, it is "
+                 f"{a['measured']:.4f}, {a['rise']:+.4f}, more than the alarm level of {a['margin']:g}. You may correct "
+                 "with a push, or pass.\n\n")
+    return (
+        f"{alarm}Round {ctx.round_index + 1} at update {ctx.step} of T = {T}; {T - ctx.step} updates left. Scheduled "
+        f"rounds come every {every} updates" + (f" (next at update {nxt})." if nxt else " (this is the last scheduled one).")
+        + "\n\n"
+        "Training loss so far (training text only; each value is the mean loss over the previous "
+        f"{ws.cfg.train.log_every} updates; * marks a value right before one of your pushes was applied):\n{curve}\n"
+        f"The training text has {n_seq:,} sequences, {per_update} per update, so a new pass over it begins about every "
+        f"{per_pass:.0f} updates (at updates {passes}). The training loss usually drops when a new pass begins, "
+        "because that text has been seen before; keep this in mind when you read the curve.\n\n"
+        f"Your rounds in this run so far:\n{hist}\n\n"
+        f"Editable matrices now (cap = rho*||W||_F with rho = {ws.ecfg.rho:g}):\n{ws.overview_table()}\n\n"
+        f"Budgets: {ws.inspection_left} inspection calls, {ws.probe_left} probe batches, {ws.attempts_left} submission attempts.\n"
+        "Inspect as needed, then either submit one push with submit_candidate (the first valid one is applied, kept, and "
+        "ends the round), or call finish_round to pass."
+    )
+
+
+def steer_fingerprint() -> str:
+    """What Part 3's lock holds for the steering editor: its instructions, the watcher note, the weight-path tool and the
+    push/pass wording, and the code that writes its round notes and the path tool's answers."""
+    import inspect
+
+    from ..utils import sha256_json
+    from .workspace import STEER_FINISH_NOTE, STEER_PATH_SPEC, STEER_SUBMIT_NOTE, EditorWorkspace
+
+    return sha256_json({
+        "template": STEER_TEMPLATE, "watcher_note": WATCHER_NOTE, "path_spec": STEER_PATH_SPEC,
+        "submit_note": STEER_SUBMIT_NOTE, "finish_note": STEER_FINISH_NOTE,
+        "brief_source": inspect.getsource(render_steer_brief) + inspect.getsource(_pct),
+        "path_tool_source": inspect.getsource(EditorWorkspace.get_path),
+    })
+
+
 def render_round_brief(ws: "EditorWorkspace") -> str:
+    if getattr(ws, "steer", False):
+        return render_steer_brief(ws)
     ctx = ws.round
     T = ws.cfg.train.total_steps
     log = ws.diag["train_log"]

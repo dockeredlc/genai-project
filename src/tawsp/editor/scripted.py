@@ -29,6 +29,8 @@ class ScriptedEditor:
             log.append({"tool": name, "args": args, "is_error": err})
             return res, err
 
+        if getattr(ws, "steer", False):  # Part 3: one push or a pass, kept
+            return self._steer_round(ws, archive_dir, log, call)
         lm, _ = call("list_matrices")
         call("get_training_diagnostics")
         rows = lm["matrices"]
@@ -72,6 +74,25 @@ class ScriptedEditor:
         call("submit_candidate", edits=spec3, rationale=why)
         if not ws.done:
             call("finish_round", note="scripted editor done")
+        if archive_dir is not None:
+            write_json(Path(archive_dir) / "editor_transcript.json", {"meta": {"backend": "scripted"}, "calls": log})
+        return {"stop": "done", "cost": {}, "meta": {"backend": "scripted", "tool_calls": len(log)}}
+
+    @staticmethod
+    def _steer_round(ws: "EditorWorkspace", archive_dir: Path | None, log: list[dict[str, Any]], call: Any) -> dict[str, Any]:
+        """Push the two steadiest matrices along the top of their latest stretch (rank 2 of R) at a quarter of the cap;
+        pass on alarms and whenever the path is not available yet."""
+        path, err = call("get_path")
+        if not err and ws.alarm is None:
+            rows = [r for r in path["matrices"] if r["direction_kept_between_stretches"]]
+            steady = sorted(rows, key=lambda r: -r["direction_kept_between_stretches"][-1])[:2]
+            call("get_path", matrix=steady[0]["name"]) if steady else None
+            spec = [{"matrix": r["name"], "B": "RU[:, 0:2] * RS[0:2]", "A": "RVt[0:2, :]", "scale_to_cap": 0.25}
+                    for r in steady]
+            if spec:
+                call("submit_candidate", edits=spec, rationale="Continue the steadiest attention matrices along their latest stretch.")
+        if not ws.done:
+            call("finish_round", note="scripted editor: pass")
         if archive_dir is not None:
             write_json(Path(archive_dir) / "editor_transcript.json", {"meta": {"backend": "scripted"}, "calls": log})
         return {"stop": "done", "cost": {}, "meta": {"backend": "scripted", "tool_calls": len(log)}}

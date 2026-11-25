@@ -422,24 +422,36 @@ def test_team_live_publishes_to_its_own_branch_and_reads_teammates(tmp_path: Pat
 
 
 def test_part3_progress_and_status(tmp_path: Path) -> None:
-    """Part 3's learning loop counts each practice seed's edits trained to the end; the step waits for part 1's LLM pools."""
+    """Part 3, step 1 counts finished and diverged rule runs per rhythm and names the run in progress; the step's
+    headline follows the furthest step reached, and the step waits for part 1's freeze."""
     import time as _t
 
     plan = _plan_repo(tmp_path)
     logs = tmp_path / "runs" / "logs" / "ui_jobs"
     logs.mkdir(parents=True)
-    pool = tmp_path / "runs" / "wt2_part3_learn" / "shared" / "llm_fb"
-    (pool / "seed_201").mkdir(parents=True)
-    (pool / "seed_201" / "summary.json").write_text("{}")
-    (pool / "seed_202" / "pool").mkdir(parents=True)
-    (pool / "seed_202" / "pool" / "proposals.json").write_text(json.dumps([{}, {}, {}]))
-    log = logs / "p3.log"
-    log.write_text("".join(f"10:0{i}:00 [Exp. B · llm_fb pool · seed 202] candidate {i} (pool): final perplexity 248.00\n" for i in range(3)))
-    lv = plan.live({"id": "p3", "key": "part3_learn", "title": "p3", "status": "running", "started": _t.time() - 60, "log": str(log)})
-    assert [i["text"] for i in lv["items"][:3]] == ["done", "3 of 7 edits trained to the end", "waiting"]
-    assert lv["now"] == "Practice seed 202: Claude's edits trained to the end, 3 of 7" and 0.25 < lv["fraction"] < 0.75
-    st = plan.snapshot()["steps"]["part3"]
-    assert st["status"] == "blocked" and st["headline"].startswith("Learning loop: 1 of 4 practice seeds")
+    (logs / "p3.log").write_text("")
+    ceil = tmp_path / "runs" / "wt2_part3_ceiling"
+    for s in (201, 202, 203, 204):
+        (ceil / "adamw" / f"seed_{s}").mkdir(parents=True)
+        (ceil / "adamw" / f"seed_{s}" / "summary.json").write_text("{}")
+    for combo, name in (("cap10_every500", "summary.json"), ("cap100_every500", "diverged.json")):
+        d = ceil / "combos" / combo / "rule_steer" / "seed_201"
+        d.mkdir(parents=True)
+        (d / name).write_text("{}")
+    cur = ceil / "combos" / "cap20_every250" / "rule_steer" / "seed_203"
+    cur.mkdir(parents=True)
+    (cur / "metrics.jsonl").write_text(json.dumps({"step": 500, "sel_nll": 6.0, "wall_seconds": 90.0}) + "\n")
+    lv = plan.live({"id": "p3", "key": "part3_ceiling", "title": "p3", "status": "running", "started": _t.time() - 60,
+                    "log": str(logs / "p3.log")})
+    assert [i["text"] for i in lv["items"]] == ["4 of 4 seeds", "2 of 16 runs (4 caps × 4 seeds)", "0 of 16 runs (4 caps × 4 seeds)",
+                                                "0 of 16 runs (4 caps × 4 seeds)"]
+    assert lv["now"] == "The rule, cap 20%, a push every 250 updates, seed 203: update 500 of 2,000"
+    assert 6 / 52 < lv["fraction"] < 7 / 52
+    snap = plan.snapshot()
+    assert snap["steps"]["part3"]["status"] == "blocked" and snap["steps"]["part3"]["headline"] == "Step 1 (the rule alone): 6 of 52 runs"
+    cells = snap["part3"]["ceiling"]["cells"]
+    assert cells["cap100_every500|201"]["status"] == "diverged" and cells["cap20_every250|203"]["status"] == "running"
+    assert snap["part3"]["practice"]["study"] == "wt2_part3_practice" and snap["part3"]["test"]["report"] is None
 
 
 def test_team_live_reads_a_snapshot_named_with_a_windows_carriage_return(tmp_path: Path) -> None:

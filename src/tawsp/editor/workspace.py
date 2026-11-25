@@ -240,7 +240,32 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
 ]
 
+# Part 3 (steering) only. Kept out of TOOL_SPECS, whose fingerprint part 1's lock holds; Part 3's lock fingerprints it.
+STEER_PATH_SPEC: dict[str, Any] = {
+    "name": "get_path",
+    "description": (
+        "The weight path in finer steps: for each editable matrix, how far it moved in each recent stretch of "
+        "steer.path_every updates (||dW||_F / ||W||_F), whether consecutive stretches keep the same direction "
+        "(cosine: 1 same, 0 unrelated, -1 reversing), and how the latest stretch compares with the earlier ones. "
+        "Stretches that contain one of your pushes are marked, since a push moves the weights too. With 'matrix': "
+        "that matrix's stretches in detail, each with its cosine with M (the movement since the previous round). The "
+        "latest stretch's movement R and its thin SVD (RU, RS, RVt) are available as variables in factor expressions."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {"matrix": {"type": "string"}},
+        "additionalProperties": False,
+    },
+}
+STEER_SUBMIT_NOTE = (
+    "Your push for this round. The first valid submission is applied to the run when the round ends and kept: it is "
+    "not compared with anything and cannot be undone. An invalid submission uses an attempt and changes nothing. "
+    "Include a short rationale saying what you expect the push to do, so later rounds can check it on the loss curve."
+)
+STEER_FINISH_NOTE = "End this round without a push (a pass). Training continues unchanged until the next round."
+
 INSPECTION_TOOLS = {
+    "get_path",
     "list_matrices",
     "get_training_diagnostics",
     "matrix_stats",
@@ -341,12 +366,12 @@ class RoundInfo:
 # ----------------------------------------------------------------------------- workspace
 
 
-def _tool_line(name: str, args: Any, result: dict[str, Any], is_error: bool) -> str:
+def _tool_line(name: str, args: Any, result: dict[str, Any], is_error: bool, steer: bool = False) -> str:
     """A plain-language console line for one workspace tool call."""
     from .live import _budget_text, _short, plural
 
     a = args if isinstance(args, dict) else {}
-    budget = _budget_text(result.get("budget"))
+    budget = _budget_text(result.get("budget"), steer)
     if is_error:
         return f"{name} → error: {_short(result.get('error'), 300)} · {budget}"
     if name == "probe_patch":
@@ -358,6 +383,11 @@ def _tool_line(name: str, args: Any, result: dict[str, Any], is_error: bool) -> 
         head = f"tests a change to {plural(len(mats), 'matrix', 'matrices')} [{shown}]"
         return (f"{head} on {plural(a.get('num_batches', 1), 'training batch', 'training batches')} → "
                 f"training loss {d:+.4f}{verdict} · {budget}" if isinstance(d, (int, float)) else f"{head} · {budget}")
+    if name == "submit_candidate" and steer:
+        n = len(a.get("edits") or [])
+        return f"PUSH ({plural(n, 'matrix', 'matrices')}), applied and kept: {_short(a.get('rationale'), 400)} · {budget}"
+    if name == "finish_round" and steer:
+        return f"passes this round: {_short(a.get('note'), 400) or '(no note)'}"
     if name == "submit_candidate":
         k = result.get("accepted_as_candidate")
         n = len(a.get("edits") or [])
@@ -369,6 +399,7 @@ def _tool_line(name: str, args: Any, result: dict[str, Any], is_error: bool) -> 
         "get_training_diagnostics": "looks at the training curve and optimizer settings",
         "list_matrices": "lists the 18 editable matrices",
         "get_movement": f"looks at how {target or 'every matrix'} moved since the last round",
+        "get_path": f"looks at the weight path of {target or 'every matrix'}, stretch by stretch",
         "matrix_stats": f"looks at statistics of {target or 'a matrix'}",
         "read_matrix": f"reads the weights of {target or 'a matrix'}",
         "get_singular_vectors": f"looks at the main directions of {target or 'a matrix'}",
@@ -394,6 +425,7 @@ class EditorWorkspace:
         # training data only: the block tensor and a decode function (no corpus object, no eval sets)
         self.train_blocks = tr.corpus.train_blocks
         self.context_len = tr.corpus.context
+        self.sequences_per_update = int(tr.sampler.b)  # with train_blocks: when a new pass over the text begins
         tok_path = tr.corpus.tokenizer_path
         self._decode: Callable[[list[int]], str] | None = (
             (lambda ids, _p=tok_path: load_tokenizer(_p).decode([int(i) for i in ids])) if tok_path else None
@@ -428,6 +460,22 @@ class EditorWorkspace:
         if ctx.anchor_weights is not None:
             self.movement = {n: W - np.asarray(ctx.anchor_weights[n], dtype=np.float64) for n, W in self.weights.items()}
         self._msvd: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        # Part 3 (steering, no judge): one push or a pass; the first valid submission is the push and ends the round.
+        # ``path`` maps earlier steps to the run's editable weights there, taken after any push at that step.
+        self.steer = bool(getattr(ctx, "steer", False))
+        self.max_accept: int | None = None
+        self.path: dict[int, dict[str, np.ndarray]] = dict(getattr(ctx, "path", None) or {})
+        self.alarm: dict[str, Any] | None = getattr(ctx, "alarm", None)
+        self.watcher = bool(getattr(ctx, "watcher", False))
+        self.push_steps: list[int] = [int(h["step"]) for h in (ctx.history or []) if h.get("pushed")]
+        self.recent: dict[str, np.ndarray] | None = None
+        self._rsvd: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        if self.steer:
+            self.attempts_left = int(self.cfg.steer.attempts)
+            self.max_accept = 1
+            prev = self.path.get(self.step - int(self.cfg.steer.path_every))
+            if prev is not None:
+                self.recent = {n: W - np.asarray(prev[n], dtype=np.float64) for n, W in self.weights.items()}
         self.specs = tool_specs(self.ecfg.read_max_elements, self.ecfg.max_matrices, self.ecfg.max_rank)
         self.require_all = getattr(self.cfg.editor, "submissions", "optional") == "all"
         if self.require_all:
@@ -435,6 +483,15 @@ class EditorWorkspace:
                 if sp["name"] == "finish_round":
                     sp["description"] = ("End this round. Refused while submissions are left: the round ends by itself "
                                          "with your last submission.")
+        if self.steer:
+            self.require_all = False
+            at = next(i for i, sp in enumerate(self.specs) if sp["name"] == "get_movement")
+            self.specs.insert(at + 1, copy.deepcopy(STEER_PATH_SPEC))
+            for sp in self.specs:
+                if sp["name"] == "submit_candidate":
+                    sp["description"] = STEER_SUBMIT_NOTE
+                elif sp["name"] == "finish_round":
+                    sp["description"] = STEER_FINISH_NOTE
         self._spec_by_name = {s["name"]: s for s in self.specs}
         self._impl: dict[str, Callable[..., dict[str, Any]]] = {
             "list_matrices": self.list_matrices,
@@ -443,6 +500,7 @@ class EditorWorkspace:
             "read_matrix": self.read_matrix,
             "get_singular_vectors": self.get_singular_vectors,
             "get_movement": self.get_movement,
+            "get_path": self.get_path,
             "read_training_examples": self.read_training_examples,
             "activation_stats": self.activation_stats,
             "probe_patch": self.probe_patch,
@@ -453,7 +511,8 @@ class EditorWorkspace:
     # ------------------------------------------------------------------ dispatch
     @property
     def done(self) -> bool:
-        return self.finished or self.attempts_left <= 0
+        return (self.finished or self.attempts_left <= 0
+                or (self.max_accept is not None and len(self.candidates) >= self.max_accept))
 
     def budget_status(self) -> dict[str, int]:
         return {
@@ -499,7 +558,7 @@ class EditorWorkspace:
             }
         )
         if self.live is not None:
-            self.live.emit("tool", **self.calls[-1], line=_tool_line(name, args, result, is_error))
+            self.live.emit("tool", **self.calls[-1], line=_tool_line(name, args, result, is_error, self.steer))
         return result, is_error
 
     def calls_summary(self) -> dict[str, int]:
@@ -537,6 +596,12 @@ class EditorWorkspace:
         if name not in self._svd:
             self._svd[name] = np.linalg.svd(self.weights[name], full_matrices=False)
         return self._svd[name]
+
+    def recent_svd(self, name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        assert self.recent is not None
+        if name not in self._rsvd:
+            self._rsvd[name] = np.linalg.svd(self.recent[name], full_matrices=False)
+        return self._rsvd[name]
 
     def movement_svd(self, name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         assert self.movement is not None
@@ -609,6 +674,9 @@ class EditorWorkspace:
             if self.movement is not None:
                 MU, MS, MVt = self.movement_svd(name)
                 env.update({"M": self.movement[name], "MU": MU, "MS": MS, "MVt": MVt})
+            if self.recent is not None:
+                RU, RS, RVt = self.recent_svd(name)
+                env.update({"R": self.recent[name], "RU": RU, "RS": RS, "RVt": RVt})
             funcs = {"mat": lambda other: self._check_matrix(str(other)).copy()}
             try:
                 B = evaluate_array(item["B"], env, funcs)
@@ -767,6 +835,58 @@ class EditorWorkspace:
     def _movement_since(self) -> tuple[str, int]:
         a = self.anchor_step if self.anchor_step is not None else 0
         return ("initialization" if a == 0 else f"the round at step {a}"), self.step - a
+
+    def get_path(self, matrix: str | None = None) -> dict[str, Any]:
+        if not self.steer:
+            raise ToolError("the weight path is not available in this round")
+        pe = int(self.cfg.steer.path_every)
+        # stretches of pe updates ending now: points at step, step - pe, ... (at most 6 stretches), oldest first
+        pts: list[tuple[int, Any]] = [(self.step, self.weights)]
+        while len(pts) < 7 and self.path.get(pts[-1][0] - pe) is not None:
+            pts.append((pts[-1][0] - pe, self.path[pts[-1][0] - pe]))
+        pts.reverse()
+        if len(pts) < 2:
+            raise ToolError(f"not enough path yet: the first stretch of {pe} updates ends at update {pe}")
+        names = [matrix] if matrix else list(self.weights)
+        if matrix:
+            self._check_matrix(matrix)
+
+        def cos(a: np.ndarray, b: np.ndarray) -> float:
+            return float((a * b).sum()) / max(float(np.linalg.norm(a) * np.linalg.norm(b)), 1e-30)
+
+        spans = [(a, b) for (a, _), (b, _) in zip(pts[:-1], pts[1:])]
+        marks = [[p for p in self.push_steps if a < p <= b] for a, b in spans]  # a point is taken after its push
+        rows = []
+        for n in names:
+            wf = max(float(np.linalg.norm(self.weights[n])), 1e-30)
+            moves = [np.asarray(wb[n], dtype=np.float64) - np.asarray(wa[n], dtype=np.float64) for (_, wa), (_, wb) in zip(pts[:-1], pts[1:])]
+            rel = [float(np.linalg.norm(d)) / wf for d in moves]
+            keep = [cos(moves[i], moves[i + 1]) for i in range(len(moves) - 1)]
+            earlier = [r for r, m in zip(rel[:-1], marks[:-1]) if not m]
+            row: dict[str, Any] = {
+                "name": n,
+                "relative_move_per_stretch": _sig_list(np.asarray(rel)),
+                "direction_kept_between_stretches": _sig_list(np.asarray(keep), 3) if keep else [],
+                "latest_vs_earlier_speed": _sig(rel[-1] / (sum(earlier) / len(earlier))) if earlier else None,
+            }
+            if matrix:
+                M = self.movement[n] if self.movement is not None else None
+                row["stretches"] = [
+                    {"updates": f"{a}-{b}", "relative_move": _sig(r), "pushes_inside": m,
+                     **({"cosine_with_M": _sig(cos(d, M), 3)} if M is not None else {})}
+                    for (a, b), r, m, d in zip(spans, rel, marks, moves)
+                ]
+            rows.append(row)
+        return {
+            "stretches": [f"{a}-{b}" for a, b in spans],
+            "stretches_with_your_pushes": [f"{a}-{b}" for (a, b), m in zip(spans, marks) if m],
+            "matrices": rows,
+            "note": (f"One value per stretch of {pe} updates, oldest first. A stretch that contains one of your pushes "
+                     "includes the push's own movement. R (the latest stretch's movement) and RU, RS, RVt are "
+                     "available in factor expressions." if self.recent is not None else
+                     f"One value per stretch of {pe} updates, oldest first. A stretch that contains one of your pushes "
+                     "includes the push's own movement."),
+        }
 
     def get_movement(self, matrix: str | None = None) -> dict[str, Any]:
         if self.movement is None:
@@ -943,7 +1063,7 @@ class EditorWorkspace:
             self.attempts.append(record)
             if self.attempts_left <= 0:
                 self.finished = True
-            raise ToolError(f"invalid submission (attempt consumed): {e}") from e
+            raise ToolError(f"invalid submission (attempt consumed{'; nothing was changed' if self.steer else ''}): {e}") from e
         k = len(self.candidates)
         patch.patch_id = f"{self.source}-s{self.step}-c{k}"
         patch.meta = {"rationale": rationale[:4000], "spec": edits, "norms": chk.norms, "attempt": record["attempt"]}
@@ -954,6 +1074,13 @@ class EditorWorkspace:
         self.attempts.append(record)
         if self.attempts_left <= 0:
             self.finished = True
+        if self.steer:
+            self.finished = True
+            return {
+                "push": "accepted",
+                "norms": {m: {kk: _sig(v) for kk, v in d.items()} for m, d in chk.norms.items()},
+                "note": "this is your push: it is applied to the run when the round ends, and kept",
+            }
         return {
             "accepted_as_candidate": k,
             "norms": {m: {kk: _sig(v) for kk, v in d.items()} for m, d in chk.norms.items()},
@@ -966,6 +1093,8 @@ class EditorWorkspace:
                             "against making no edit and kept only if it is better, so a weaker idea costs nothing.")
         self.finished = True
         self.finish_note = (note or "")[:2000]
+        if self.steer:
+            return {"ok": True, "passed": not self.candidates}
         return {"ok": True, "candidates": len(self.candidates)}
 
     # ------------------------------------------------------------------ brief

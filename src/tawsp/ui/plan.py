@@ -26,10 +26,14 @@ from typing import Any
 
 FULL_STUDY, FULL_CFG, FULL_PROTOCOL = "wt103_full", "configs/wt103_full.json", "protocol/frozen_protocol_wt103.json"  # core runs, part 2
 FULL_POOLS = ["llm", "jump"]
-# Part 3: Claude learns from its own track record (a follow-up with its own lock and fresh seeds)
-P3_STUDY, P3_LEARN, P3_CFG, P3_PROTOCOL = "wt2_part3", "wt2_part3_learn", "configs/wt2_part3.json", "protocol/frozen_protocol_part3.json"
-P3_CONDS, P3_POOLS, P3_SEEDS, P3_LEARN_SEEDS = (["adamw", "jump_lookahead", "tawsp", "tawsp_fb", "adamw_matched_tawsp_fb_seconds"], ["llm_fb", "llm"],
-                                                [6, 7, 8, 9, 10], [201, 202, 203, 204])
+# Part 3: can Claude reach plain training's final quality sooner? One push or a pass every few hundred updates, always
+# kept: no judge, no copies, no undo (a follow-up with its own lock and fresh seeds). Step 1: the rule alone at several
+# caps and rhythms; step 2: Claude on practice seeds; step 3: the test on seeds 6-10.
+P3_STUDY, P3_CEIL, P3_CFG, P3_PROTOCOL = "wt2_part3", "wt2_part3_ceiling", "configs/wt2_part3.json", "protocol/frozen_protocol_part3.json"
+P3_PRACTICE = "wt2_part3_practice"  # the first practice study; later ones are wt2_part3_practice_<name>
+P3_CONDS, P3_SEEDS, P3_PRACTICE_SEEDS = ["adamw", "rule_steer", "claude_steer"], [6, 7, 8, 9, 10], [201, 202, 203, 204]
+P3_CAPS, P3_EVERY = [0.1, 0.2, 0.4, 1.0], [500, 250, 100]
+P3_RUN_S = 375.0  # one 2,000-update run on this Mac, without Claude
 EVAL_A = ["adamw", "adamw_matched_tawsp_seconds", "immediate_wsp", "tawsp", "random_lookahead", "gradient_lookahead",
           "jump_lookahead", "jump_immediate"]
 NON_LLM = ["adamw", "random_lookahead", "gradient_lookahead", "jump_lookahead", "jump_immediate"]
@@ -46,7 +50,8 @@ MOVEMENT_OPTIONS = ("continue", "both", "none")
 COND_LABEL = {"adamw": "AdamW", "jump_lookahead": "Jump + lookahead", "jump_immediate": "Jump + immediate",
               "gradient_lookahead": "Gradient + lookahead", "random_lookahead": "Random + lookahead", "immediate_wsp": "Immediate WSP",
               "tawsp": "TA-WSP", "adamw_matched_tawsp_seconds": "AdamW, equal compute", "tawsp_fb": "TA-WSP + track record",
-              "adamw_matched_tawsp_fb_seconds": "AdamW, equal compute"}
+              "adamw_matched_tawsp_fb_seconds": "AdamW, equal compute", "rule_steer": "Jump rule, pushes kept",
+              "claude_steer": "Claude, pushes kept"}
 MANUAL_STEPS = ("analysis", "poster", "final")
 EXIT_MARK = "[ui] exit code "
 
@@ -291,11 +296,13 @@ class Plan:
             # later parts run from their own script, so a running part 1 never has its script edited underneath it
             "full": {"title": "Core runs, part 2: full scale", "argv": ["bash", "scripts/more_runs.sh"], "env": {"STAGES": "full"}},
             "full_report": {"title": "Rebuild the part 2 report", "argv": [tawsp, "report", "--config", FULL_CFG]},
-            "part3_learn": {"title": "Part 3, step 1: Claude learns from its track record", "argv": ["bash", "scripts/more_runs.sh"],
-                            "env": {"STAGES": "part3_learn"}},
-            "part3_test": {"title": "Part 3, step 2: lock it and test on seeds 6–10", "argv": ["bash", "scripts/more_runs.sh"],
+            "part3_ceiling": {"title": "Part 3, step 1: how much room? (the rule alone)", "argv": ["bash", "scripts/more_runs.sh"],
+                              "env": {"STAGES": "part3_ceiling"}},
+            "part3_practice": {"title": "Part 3, step 2: Claude on practice seeds", "argv": ["bash", "scripts/more_runs.sh"],
+                               "env": {"STAGES": "part3_practice"}},
+            "part3_test": {"title": "Part 3, step 3: lock it and test on seeds 6–10", "argv": ["bash", "scripts/more_runs.sh"],
                            "env": {"STAGES": "part3_test"}},
-            "part3_report": {"title": "Rebuild the Part 3 report", "argv": [tawsp, "report", "--config", P3_CFG]},
+            "part3_report": {"title": "Rebuild the Part 3 report", "argv": [tawsp, "steer-report", "--config", P3_CFG]},
             "report": {"title": "Rebuild the main report", "argv": [tawsp, "report", "--config", cfg]},
             "preview_report": {"title": "Rebuild the preview report",
                                "argv": [tawsp, "report", "--config", cfg, "--set", "study.name=wt2_preview_v2"]},
@@ -537,6 +544,88 @@ class Plan:
                                                                      else "partial" if d.exists() else "todo")
                 cells[f"{p}|{s}"] = {"status": st}
         return cells
+
+    # ------------------------------------------------------------------ Part 3 (steering)
+    @staticmethod
+    def _steer_compact(rep: Any) -> dict[str, Any] | None:
+        """The parts of a steer report (tawsp steer-report) the page shows."""
+        if not isinstance(rep, dict):
+            return None
+        stat = lambda st: {k: (st or {}).get(k) for k in ("mean", "ci95", "n", "n_positive", "values")}  # noqa: E731
+        methods = {}
+        for c, m in (rep.get("methods") or {}).items():
+            methods[c] = {k: m.get(k) for k in ("seeds", "diverged_seeds", "ends_better", "pushes", "passes", "extra_rounds",
+                                                "alarms", "extra_compute_updates_mean", "editor_wall_seconds_mean")}
+            for k in ("updates_sooner", "net_updates_sooner", "final_rel_ppl", "updates_sooner_selection_text"):
+                methods[c][k] = stat(m.get(k))
+        return {"methods": methods, "claude_vs_rule": stat(rep.get("claude_vs_rule_updates_sooner")) if rep.get("claude_vs_rule_updates_sooner") else None,
+                "watcher": rep.get("watcher_calibration"), "rule": rep.get("rule")}
+
+    def _p3_cell(self, d: Path) -> str:
+        if (d / "summary.json").exists():
+            return "done"
+        if (d / "diverged.json").exists():
+            return "diverged"
+        if d.exists():
+            return "running" if time.time() - _newest(d) < 900 or time.time() - _newest(d / "rounds") < 900 else "partial"
+        return "todo"
+
+    def part3_data(self) -> dict[str, Any]:
+        from ..experiments import ceiling_combo_name
+
+        cfg3 = _rj(self.root / P3_CFG) or {}
+        settings = {"rho": (cfg3.get("edit") or {}).get("rho"), "every": (cfg3.get("steer") or {}).get("every"),
+                    "alarm_margin": (cfg3.get("steer") or {}).get("alarm_margin")}
+        # step 1: the rule alone
+        ceil = self.runs / P3_CEIL
+        cells: dict[str, Any] = {}
+        current = None
+        for s in P3_PRACTICE_SEEDS:
+            st = self._p3_cell(ceil / "adamw" / f"seed_{s}")
+            cells[f"adamw|{s}"] = {"status": st}
+            if st == "running" and current is None:
+                current = {"dir": str(ceil / "adamw" / f"seed_{s}"), "seed": s, "label": "Plain AdamW"}
+        by_every = {}
+        for ev in P3_EVERY:
+            n = 0
+            for cap in P3_CAPS:
+                name = ceiling_combo_name(cap, ev)
+                for s in P3_PRACTICE_SEEDS:
+                    d = ceil / "combos" / name / "rule_steer" / f"seed_{s}"
+                    st = self._p3_cell(d)
+                    cells[f"{name}|{s}"] = {"status": st}
+                    n += st in ("done", "diverged")
+                    if st == "running" and current is None:
+                        current = {"dir": str(d), "seed": s, "label": f"The rule, cap {cap * 100:g}%, a push every {ev} updates"}
+            by_every[str(ev)] = n
+        adamw_done = sum(cells[f"adamw|{s}"]["status"] == "done" for s in P3_PRACTICE_SEEDS)
+        crep = _rj(ceil / "ceiling_report.json")
+        ceiling_rows = None
+        if isinstance(crep, dict):
+            stat = lambda st: {k: (st or {}).get(k) for k in ("mean", "ci95", "n", "n_positive")}  # noqa: E731
+            ceiling_rows = [{"combo": r.get("combo"), "rho": r.get("rho"), "every": r.get("every"), "seeds": r.get("seeds"),
+                             "diverged": len(r.get("diverged_seeds") or []), "ends_better": r.get("ends_better"),
+                             "updates_sooner": stat(r.get("updates_sooner")), "net": stat(r.get("net_updates_sooner")),
+                             "final_rel_ppl": stat(r.get("final_rel_ppl"))} for r in crep.get("rows") or []]
+        # step 2: Claude on practice seeds (the newest practice study)
+        studies = sorted((d for d in self.runs.glob(P3_PRACTICE + "*") if d.is_dir()), key=_newest)
+        pstudy = studies[-1].name if studies else P3_PRACTICE
+        # step 3: the test
+        grid = self.grid(P3_STUDY, P3_CONDS, P3_SEEDS)
+        return {
+            "settings": settings,
+            "ceiling": {"cells": cells, "adamw_done": adamw_done, "by_every": by_every, "current": current,
+                        "done": adamw_done + sum(by_every.values()), "total": 4 + 16 * len(P3_EVERY),
+                        "report": ceiling_rows, "best": (crep or {}).get("best") if isinstance(crep, dict) else None,
+                        "watcher": (crep or {}).get("watcher_calibration") if isinstance(crep, dict) else None,
+                        "caps": P3_CAPS, "every": P3_EVERY, "seeds": P3_PRACTICE_SEEDS},
+            "practice": {"study": pstudy, "studies": [d.name for d in studies], "seeds": P3_PRACTICE_SEEDS,
+                         "grid": self.grid(pstudy, ["claude_steer"], P3_PRACTICE_SEEDS),
+                         "report": self._steer_compact(_rj(self.runs / pstudy / "steer_report.json"))},
+            "test": {"grid": grid, "conds": P3_CONDS, "seeds": P3_SEEDS,
+                     "report": self._steer_compact(_rj(self.runs / P3_STUDY / "steer_report.json"))},
+            "frozen": (self.root / P3_PROTOCOL).exists(),
+        }
 
     def report(self, study: str) -> dict[str, Any] | None:
         path = self.runs / study / "report.json"
@@ -845,62 +934,69 @@ class Plan:
                 out["eta_current_s"] = (T - cur[2]["step"]) * cur[2]["rate"]
             out["cadence"] = f"a progress point every 50 updates; {ed} rounds take a minute or two each"
             newest = max(newest, _newest(self.runs / study))
-        elif key == "part3_learn":
-            learn, items, cur = self.pools(P3_LEARN, P3_LEARN_SEEDS, ["llm_fb"]), [], None
-            for s in P3_LEARN_SEEDS:
-                st = learn[f"llm_fb|{s}"]["status"]
-                props = _rj(self.runs / P3_LEARN / "shared" / "llm_fb" / f"seed_{s}" / "pool" / "proposals.json")
-                n_tot = 1 + 2 * len(props) if isinstance(props, list) and props else 7
-                n_end = n_tot if st == "done" else 0 if st == "todo" else \
-                    min(n_tot, len(re.findall(rf"\[Exp\. B · llm_fb pool · seed {s}\] candidate \d+ ", tail)))
-                frac = 1.0 if st == "done" else 0.0 if st == "todo" else 0.05 + 0.95 * n_end / n_tot
-                if st in ("running", "partial") and cur is None:
-                    cur = (s, n_end, n_tot, bool(props))
-                items.append({"label": f"Practice seed {s}", "state": "done" if st == "done" else "running" if st in ("running", "partial") else "waiting",
-                              "frac": frac, "text": "done" if st == "done" else "waiting" if st == "todo" else
-                              f"{n_end} of {n_tot} edits trained to the end" if props else "Claude is suggesting edits"})
-            out.update(items=items, fraction=sum(i["frac"] for i in items) / len(items), eta_s=sum(1 - i["frac"] for i in items) * 1500.0,
-                       cadence="the bar moves each time an edit is trained to the end (every 3–4 minutes)")
-            out["now"] = ((f"Practice seed {cur[0]}: " + (f"Claude's edits trained to the end, {cur[1]} of {cur[2]}" if cur[3]
-                          else "Claude reads its track record and suggests edits")) if cur
-                          else "Updating the track record" if all(i["state"] == "done" for i in items) else "Getting ready")
-            if (self.runs / P3_LEARN).exists():
-                newest = max(newest, _newest(self.runs / P3_LEARN))
+        elif key == "part3_ceiling":
+            d3 = self.part3_data()
+            c = d3["ceiling"]
+            items = [{"label": "Plain AdamW", "state": "done" if c["adamw_done"] == 4 else "running" if c["adamw_done"] else "waiting",
+                      "frac": c["adamw_done"] / 4, "text": f"{c['adamw_done']} of 4 seeds"}]
+            for ev in P3_EVERY:
+                dn = c["by_every"][str(ev)]
+                items.append({"label": f"A push every {ev} updates", "state": "done" if dn == 16 else "running" if dn else "waiting",
+                              "frac": dn / 16, "text": f"{dn} of 16 runs (4 caps × 4 seeds)"})
+            cur, part = c.get("current"), 0.0
+            if cur:
+                prog = self._run_prog(Path(cur["dir"]), 2000)
+                part = prog["step"] / 2000
+                out["now"] = f"{cur['label']}, seed {cur['seed']}: update {prog['step']:,} of 2,000"
+                if prog["rate"]:
+                    out["eta_current_s"] = (2000 - prog["step"]) * prog["rate"]
+            else:
+                out["now"] = "Writing the report" if c["done"] == c["total"] else "Getting ready"
+            out.update(items=items, fraction=(c["done"] + part) / c["total"], eta_s=(c["total"] - c["done"] - part) * P3_RUN_S,
+                       cadence="each run takes about 6 minutes; a progress point every 50 updates")
+            if (self.runs / P3_CEIL).exists():
+                newest = max(newest, _newest(self.runs / P3_CEIL))
+        elif key == "part3_practice":
+            d3 = self.part3_data()
+            pr = d3["practice"]
+            items, cur = [], None
+            for s in P3_PRACTICE_SEEDS:
+                d = self.runs / pr["study"] / "claude_steer" / f"seed_{s}"
+                r = self._run_prog(d, 2000)
+                it = self._item(f"Practice seed {s}", r)
+                n_r = len(list((d / "rounds").glob("step_*/round.json"))) if (d / "rounds").exists() else 0
+                if r["exists"] and not r["done"]:
+                    it["text"] += f" · {n_r} Claude round{'' if n_r == 1 else 's'} done"
+                    cur = cur or (s, r, n_r)
+                items.append(it)
+            out.update(items=items, fraction=sum(i["frac"] for i in items) / len(items),
+                       eta_s=sum(1 - i["frac"] for i in items) * (P3_RUN_S + 7 * 90),
+                       cadence="a progress point every 50 updates; each Claude round takes a minute or two")
+            out["now"] = (f"Claude, practice seed {cur[0]}: update {cur[1]['step']:,} of 2,000 · {cur[2]} rounds done" if cur
+                          else "Writing the practice report" if all(i["state"] == "done" for i in items) else "Getting ready")
+            if (self.runs / pr["study"]).exists():
+                newest = max(newest, _newest(self.runs / pr["study"]))
         elif key in ("part3_test", "part3_report"):
-            grid, pools = self.grid(P3_STUDY, P3_CONDS, P3_SEEDS), self.pools(P3_STUDY, P3_SEEDS, P3_POOLS)
-            r_done = sum(v["status"] == "done" for v in grid.values())
-            rounds = sum(v["rounds"] for k, v in grid.items() if k.split("|")[0] in ("tawsp", "tawsp_fb"))
-            def pool_part(name: str) -> tuple[int, float, str]:
-                done, part, txt = 0, 0.0, ""
-                for s in P3_SEEDS:
-                    st = pools[f"{name}|{s}"]["status"]
-                    if st == "done":
-                        done += 1
-                    elif st in ("running", "partial"):
-                        props = _rj(self.runs / P3_STUDY / "shared" / name / f"seed_{s}" / "pool" / "proposals.json")
-                        n_tot = 1 + 2 * len(props) if isinstance(props, list) and props else 7
-                        n_end = min(n_tot, len(re.findall(rf"\[Exp\. B · {name} pool · seed {s}\] candidate \d+ ", tail)))
-                        part, txt = n_end / n_tot, f"seed {s}: {n_end} of {n_tot} edits trained to the end" if props else f"seed {s}: Claude is suggesting edits"
-                return done, part, txt
-            fb, pl = pool_part("llm_fb"), pool_part("llm")
-            out["items"] = [
-                {"label": "Full runs, seeds 6–10", "state": "done" if r_done == len(grid) else "running", "frac": r_done / len(grid),
-                 "text": f"{r_done} of {len(grid)} runs · {rounds} of 30 Claude rounds"},  # includes the equal-compute AdamW runs
-                {"label": "Extra tests, with the record", "state": "done" if fb[0] == 5 else "running" if fb[0] or fb[2] else "waiting",
-                 "frac": (fb[0] + fb[1]) / 5, "text": f"{fb[0]} of 5" + (f" · now {fb[2]}" if fb[2] else "")},
-                {"label": "Extra tests, without it", "state": "done" if pl[0] == 5 else "running" if pl[0] or pl[2] else "waiting",
-                 "frac": (pl[0] + pl[1]) / 5, "text": f"{pl[0]} of 5" + (f" · now {pl[2]}" if pl[2] else "")}]
-            out["fraction"] = (r_done + 2 * (fb[0] + fb[1] + pl[0] + pl[1])) / (len(grid) + 20)
-            cur = next(((c, s) for c in P3_CONDS for s in P3_SEEDS if grid[f"{c}|{s}"]["status"] == "running"), None)
+            grid = self.grid(P3_STUDY, P3_CONDS, P3_SEEDS)
+            items = []
+            for c in P3_CONDS:
+                dn = sum(grid[f"{c}|{s}"]["status"] == "done" for s in P3_SEEDS)
+                extra = f" · {sum(grid[f'{c}|{s}']['rounds'] for s in P3_SEEDS)} Claude rounds" if c == "claude_steer" else ""
+                items.append({"label": COND_LABEL.get(c, c), "state": "done" if dn == 5 else "running" if dn else "waiting",
+                              "frac": dn / 5, "text": f"{dn} of 5 seeds{extra}"})
+            cur = next(((c, s) for s in P3_SEEDS for c in P3_CONDS if grid[f"{c}|{s}"]["status"] == "running"), None)
+            part = 0.0
             if cur:
                 prog = self._run_prog(self.runs / P3_STUDY / cur[0] / f"seed_{cur[1]}", 2000)
+                part = prog["step"] / 2000
                 out["now"] = f"{COND_LABEL.get(cur[0], cur[0])}, seed {cur[1]}: update {prog['step']:,} of 2,000"
                 if prog["rate"]:
                     out["eta_current_s"] = (2000 - prog["step"]) * prog["rate"]
             else:
-                out["now"] = (f"Experiment B, Claude with its record, {fb[2]}" if fb[2] else f"Experiment B, Claude without it, {pl[2]}" if pl[2]
-                              else "Locking the record, then the runs" if not (self.root / P3_PROTOCOL).exists() else "Working (see the console)")
-            out["cadence"] = "a progress point every 50 updates; Claude rounds take a minute or two each"
+                out["now"] = ("Locking the settings, then the runs" if not (self.root / P3_PROTOCOL).exists()
+                              else "Writing the report" if all(i["state"] == "done" for i in items) else "Working (see the console)")
+            done = sum(v["status"] == "done" for v in grid.values())
+            out.update(items=items, fraction=(done + part) / len(grid), cadence="a progress point every 50 updates; Claude rounds take a minute or two each")
             if (self.runs / P3_STUDY).exists():
                 newest = max(newest, _newest(self.runs / P3_STUDY))
         elif key == "check":
@@ -992,10 +1088,7 @@ class Plan:
             full_grid, full_rep = self.grid(FULL_STUDY, EVAL_A, full_seeds), self.report(FULL_STUDY)
             full_pools = {k: v for k, v in self.pools(FULL_STUDY, full_seeds).items() if k.split("|")[0] in FULL_POOLS}
             full_frozen = (self.root / FULL_PROTOCOL).exists()
-            p3_grid, p3_pools = self.grid(P3_STUDY, P3_CONDS, P3_SEEDS), self.pools(P3_STUDY, P3_SEEDS, P3_POOLS)
-            p3_learn, p3_rep, p3_frozen = self.pools(P3_LEARN, P3_LEARN_SEEDS, ["llm_fb"]), self.report(P3_STUDY), (self.root / P3_PROTOCOL).exists()
-            nb_path = self.root / ("protocol/part3_notebook.md" if p3_frozen else f"runs/{P3_LEARN}/notebook.md")
-            nb_text = nb_path.read_text()[:40000] if nb_path.exists() else None
+            p3 = self.part3_data()
             freeze = self.freeze_data()
             test = self.test_data()
 
@@ -1073,14 +1166,15 @@ class Plan:
                 else "blocked" if blocked else "ready",
                 (f"{f_done} of {f_tot} runs and {fb_done} of {fb_tot} pools finished" if full_frozen or f_done else "Not started; its settings are locked when it starts"),
                 progress=[f_done + fb_done, f_tot + fb_tot])
-            part1_llm = all(pools.get(f"llm|{s}", {}).get("status") == "done" for s in seeds)
-            l_done = sum(v["status"] == "done" for v in p3_learn.values())
-            t_done, t_tot = count(p3_grid)[0] + count(p3_pools)[0], len(p3_grid) + len(p3_pools)
-            put("part3", "running" if run_key in ("part3_learn", "part3_test", "part3_report") else "done" if p3_rep and t_done == t_tot
-                else "blocked" if blocked or not part1_llm else "ready",
-                (f"Learning loop: {l_done} of {len(p3_learn)} practice seeds; " + (f"test: {t_done} of {t_tot} finished" if p3_frozen else "test not started"))
-                if l_done or p3_frozen else "Waits for part 1’s Experiment B with Claude" if not part1_llm else "Not started",
-                progress=[l_done + t_done, len(p3_learn) + t_tot])
+            c3, pr3 = p3["ceiling"], p3["practice"]
+            t_done, t_tot = count(p3["test"]["grid"])
+            pr_done = sum(v["status"] == "done" for v in pr3["grid"].values())
+            put("part3", "running" if run_key in ("part3_ceiling", "part3_practice", "part3_test", "part3_report")
+                else "done" if p3["test"]["report"] and t_done == t_tot else "blocked" if blocked or not frozen else "ready",
+                (f"Test: {t_done} of {t_tot} runs finished" if p3["frozen"]
+                 else f"Step 2 (Claude, practice): {pr_done} of {len(pr3['grid'])} seeds" if pr_done or pr3["report"]
+                 else f"Step 1 (the rule alone): {c3['done']} of {c3['total']} runs" if c3["done"] else "Not started"),
+                progress=[c3["done"] + pr_done + t_done, c3["total"] + len(pr3["grid"]) + t_tot])
             man = prog.get("manual") or {}
             put("analysis", "done" if (man.get("analysis") or {}).get("done") else "ready" if core_rep else "blocked",
                 "Report ready to analyse" if core_rep else "Waits for the core report")
@@ -1097,9 +1191,7 @@ class Plan:
                     "core": {"grid": core, "pools": pools, "report": core_rep, "conds": EVAL_A, "seeds": seeds, "pool_names": POOLS},
                     "full": {"grid": full_grid, "pools": full_pools, "report": full_rep, "conds": EVAL_A, "seeds": full_seeds, "pool_names": FULL_POOLS,
                              "frozen": full_frozen, "total_steps": 14000},
-                    "part3": {"grid": p3_grid, "pools": p3_pools, "learn": p3_learn, "report": p3_rep, "frozen": p3_frozen, "seeds": P3_SEEDS,
-                              "learn_seeds": P3_LEARN_SEEDS, "conds": P3_CONDS, "pool_names": P3_POOLS, "notebook": nb_text,
-                              "notebook_edits": nb_text.count("\n- Seed ") if nb_text else 0},
+                    "part3": p3,
                     "freeze": freeze, "test": test, "config": {"lr": (cfg.get("optim") or {}).get("lr"), "editor": cfg.get("editor") or {}},
                     "recipe": self.recipe(),
                     "jobs": list(reversed(self.jobs.jobs[-30:])), "running": running, "light_running": light_running,

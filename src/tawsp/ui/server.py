@@ -464,7 +464,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("this step needs an explicit confirmation")
                 if key == "freeze" and plan.protocol_path.exists():
                     raise PermissionError("the protocol is already frozen")
-                if key in ("core", "report", "test_eval", "full", "full_report", "part3_learn", "part3_test", "part3_report") and not plan.protocol_path.exists():
+                if key in ("core", "report", "test_eval", "full", "full_report", "part3_ceiling", "part3_practice", "part3_test", "part3_report") and not plan.protocol_path.exists():
                     raise PermissionError("freeze the protocol first: evaluation seeds stay closed until then")
                 extra = {"NOTES": plan.freeze_notes()} if key == "freeze" else None
                 job = plan.jobs.start(key, extra)

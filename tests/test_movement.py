@@ -113,6 +113,7 @@ def test_movement_example_options_and_recipe_hash():
     d["editor"].pop("movement_example")
     d["editor"].pop("submissions")
     d["editor"].pop("notebook")  # Part 3's field: empty by default, and then left out of the recipe
+    d.pop("steer")  # Part 3's steering section: off by default, and then left out of the recipe
     from tawsp.utils import sha256_json
     from tawsp.config import Config as C
     for dotted in C.NON_RECIPE:
