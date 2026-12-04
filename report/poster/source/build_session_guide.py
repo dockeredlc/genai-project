@@ -152,7 +152,212 @@ def head():
     return svg(W, H, b, "Claude's previous-token head sharpened during training; only Claude's final models have one")
 
 
+# ------------------------------------------------------------------ concept diagrams (added Dec 4)
+LIGHTG, TINT, CONTOUR = "#5DB487", "#E9F6EF", "#D3D8DF"
+
+
+def th(x, y, s, size=14, fill=INK, anchor="start", weight=400):
+    """Text with a white halo, for labels that sit on top of lines."""
+    return (f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" fill="{fill}" text-anchor="{anchor}" font-weight="{weight}" '
+            f'font-family="{FONT}" stroke="#fff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">{s}</text>')
+
+
+def tip(name, color):
+    return (f'<marker id="{name}" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="12" '
+            f'markerHeight="12" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="{color}"/></marker>')
+
+
+def gradjump():
+    W, H, cx, cy = 720, 300, 630, 190
+    b = ["<defs>" + tip("gjP", PURPLE) + tip("gjG", GREEN) + "</defs>"]
+    for rx, ry in ((60, 13), (175, 36), (310, 60), (450, 84), (580, 108)):
+        b.append(f'<ellipse cx="{cx}" cy="{cy}" rx="{rx}" ry="{ry}" fill="none" stroke="{CONTOUR}" stroke-width="1.5"/>')
+    P = [(40, 70), (125, 236), (165, 128), (212, 240), (258, 138), (304, 232), (348, 146), (392, 226), (434, 153)]
+    b.append(f'<path d="{path(P)}" fill="none" stroke="{PLAIN}" stroke-width="1.6"/>')
+    b += [f'<circle cx="{x}" cy="{y}" r="4.5" fill="{PLAIN}"/>' for x, y in P[:-1]]
+    b.append(f'<line x1="258" y1="138" x2="434" y2="153" stroke="{LIGHTG}" stroke-width="2" stroke-dasharray="5 4"/>')
+    b.append(f'<line x1="434" y1="153" x2="597" y2="167" stroke="{GREEN}" stroke-width="3.5" marker-end="url(#gjG)"/>')
+    b.append(f'<line x1="434" y1="153" x2="449" y2="226" stroke="{PURPLE}" stroke-width="3.5" marker-end="url(#gjP)"/>')
+    b.append(f'<circle cx="434" cy="153" r="7.5" fill="#fff" stroke="{INK}" stroke-width="3"/>')
+    b.append(f'<circle cx="{cx}" cy="{cy}" r="4.5" fill="{MUTED}"/>')
+    b.append(th(cx + 12, cy + 5, "lowest loss", 13, MUTED))
+    b.append(th(30, 34, "AdamW's updates", 14, INK, weight=700))
+    b.append(th(30, 52, "zig-zag across the valley, creep along it", 13, MUTED))
+    b.append(th(310, 126, "recent movement", 13, "#2F7D57", "middle"))
+    b.append(th(434, 133, "now · update 1,000", 13, INK, "middle", 700))
+    b.append(th(468, 194, "jump along the path", 15, GREEN, weight=700))
+    b.append(th(468, 212, "continue the recent movement", 13, MUTED))
+    b.append(th(450, 256, "gradient step", 15, PURPLE, "middle", 700))
+    b.append(th(450, 274, "steepest way down, right here", 13, MUTED, "middle"))
+    return svg(W, H, b, "Cartoon of a narrow loss valley. AdamW's updates zig-zag across it. A gradient step points across the "
+                        "valley; a jump continues the recent movement along it.")
+
+
+def speed():
+    W, H, x0, x1 = 720, 200, 150, 690
+    X = lambda u: x0 + (x1 - x0) * u / 2000
+    b = []
+    for u in (0, 500, 1000, 1500, 2000):
+        b.append(f'<line x1="{X(u):.1f}" x2="{X(u):.1f}" y1="36" y2="148" stroke="{GRID}" stroke-width="1"/>')
+        b.append(t(X(u), 166, f"{u:,}", 13, MUTED, "middle"))
+    b.append(t((x0 + x1) / 2, 190, "training updates", 13, MUTED, "middle"))
+    b.append(t(x0 - 12, 66, "plain AdamW", 15, MUTED, "end", 700))
+    b.append(f'<rect x="{x0}" y="46" width="{X(2000) - x0:.1f}" height="28" rx="4" fill="#E1E4E9"/>')
+    b.append(t(x0 + 10, 65, "2,000 updates to reach its own final quality", 14, INK))
+    b.append(t(x0 - 12, 122, "Claude", 15, GREEN, "end", 700))
+    b.append(f'<rect x="{x0}" y="102" width="{X(1368) - x0:.1f}" height="28" rx="4" fill="{GREEN}"/>')
+    b.append(t(x0 + 10, 121, "1,368 updates to reach that same quality", 14, "#fff", weight=700))
+    b.append(f'<rect x="{X(1368) + 2:.1f}" y="102" width="{X(2000) - X(1368) - 2:.1f}" height="28" rx="4" fill="{TINT}" '
+             f'stroke="{GREEN}" stroke-dasharray="4 3"/>')
+    b.append(t((X(1368) + X(2000)) / 2, 121, "632 saved", 14, "#17704A", "middle", 700))
+    b.append(f'<line x1="{X(1368):.1f}" x2="{X(1368):.1f}" y1="32" y2="140" stroke="{INK}" stroke-width="1.5" stroke-dasharray="3 3"/>')
+    b.append(t(X(1368), 24, "update 1,368", 13, INK, "middle", 700))
+    return svg(W, H, b, "Plain AdamW needs all 2,000 updates to reach its final quality; Claude's runs reach it at update 1,368, 632 sooner")
+
+
+def twoways():
+    W, H, x0 = 720, 150, 150
+    X = lambda p: x0 + p * 2.1
+    g0, g1 = X(226), X(247)
+    b = [t(x0 - 12, 42, "plain AdamW", 15, MUTED, "end", 700),
+         f'<rect x="{x0}" y="22" width="{X(247) - x0:.1f}" height="28" rx="4" fill="#E1E4E9"/>',
+         t(X(247) - 10, 41, "247", 14, INK, "end", 700),
+         t(x0 - 12, 92, "Claude", 15, GREEN, "end", 700),
+         f'<rect x="{x0}" y="72" width="{X(226) - x0:.1f}" height="28" rx="4" fill="{GREEN}"/>',
+         t(X(226) - 10, 91, "226", 14, "#fff", "end", 700),
+         f'<path d="M{g0:.1f} 106 L{g0:.1f} 114 L{g1:.1f} 114 L{g1:.1f} 106" fill="none" stroke="{INK}" stroke-width="1.5"/>',
+         t((g0 + g1) / 2, 134, "gap ≈ 21", 14, INK, "middle", 700),
+         t(x0, 134, "final perplexity, mean of seeds 6–8 (lower is better)", 13, MUTED)]
+    return svg(W, H, b, "Final perplexity: plain AdamW about 247, Claude about 226, a gap of about 21")
+
+
+def judge():
+    W, H, sx, sy = 720, 272, 40, 140
+    b = ["<defs>" + tip("jgA", MUTED) + tip("jgB", INK) + "</defs>"]
+    rows = ((55, "no-edit copy", PLAIN, ' stroke-dasharray="7 5"'), (110, "patch 1", INK, ""), (165, "patch 2", INK, ""),
+            (220, "patch 3", INK, ""))
+    for y, lab, col, dash in rows:
+        b.append(f'<path d="M{sx + 11} {sy} C {sx + 60} {sy} {sx + 60} {y} {sx + 110} {y} L 420 {y}" fill="none" '
+                 f'stroke="{col}" stroke-width="3"{dash}/>')
+        b.append(th(sx + 118, y - 9, lab, 13.5, MUTED if col == PLAIN else INK, weight=700))
+        b.append(f'<line x1="420" y1="{y}" x2="452" y2="{min(max(y, 96), 186)}" stroke="{MUTED}" stroke-width="1.6" '
+                 f'marker-end="url(#jgA)"/>')
+    b.append(f'<circle cx="{sx}" cy="{sy}" r="11" fill="#fff" stroke="{INK}" stroke-width="3"/>')
+    b.append(t(sx, sy + 34, "update t", 13, INK, "middle", 700))
+    b.append(t(285, 22, "each copy trains 0 updates (judge now) or 50 (lookahead), on the same batches", 13, MUTED, "middle"))
+    b.append(f'<rect x="458" y="82" width="160" height="118" rx="10" fill="#F1F3F6" stroke="#D5D9E0"/>')
+    lines = (("judge", 15, 700), ("loss on the", 13, 400), ("selection set: keep", 13, 400), ("the best patch only if", 13, 400),
+             ("it beats the copy", 13, 400), ("by 2 standard errors", 13, 400))
+    for i, (s, size, w) in enumerate(lines):
+        b.append(t(538, 104 + i * 17, s, size, INK, "middle", w))
+    b.append(f'<line x1="626" y1="141" x2="710" y2="141" stroke="{INK}" stroke-width="2.5" marker-end="url(#jgB)"/>')
+    b.append(t(668, 126, "keep training", 13, INK, "middle", 700))
+    b.append(t(668, 162, "from the winner", 13, MUTED, "middle"))
+    b.append(t(12, 262, "3 patches from one editor: Claude, the jump, a gradient step or random directions", 13, MUTED))
+    return svg(W, H, b, "One Part 1 round: an unedited copy and three patched copies train on the same batches; a judge keeps "
+                        "the best patch only if it clearly beats the unedited copy")
+
+
+def averaging():
+    W, H = 720, 252
+    Y = lambda x: 200 - 140 * ((x - 360) / 240) ** 2
+    b = ["<defs>" + tip("avA", GREEN) + "</defs>"]
+    b.append(f'<path d="{path([(x, Y(x)) for x in range(110, 611, 5)])}" fill="none" stroke="{INK}" stroke-width="2.2"/>')
+    P = [(x, Y(x)) for x in (170, 540, 210, 505, 232, 486, 250, 470)]
+    b.append(f'<path d="{path(P)}" fill="none" stroke="{PLAIN}" stroke-width="1.4"/>')
+    b += [f'<circle cx="{x}" cy="{y:.1f}" r="4" fill="{PLAIN}"/>' for x, y in P[:-2]]
+    (ax, ay), (bx, by) = P[-2], P[-1]
+    mx = bx + 0.25 * (ax - bx)
+    b.append(f'<line x1="{bx}" y1="{by:.1f}" x2="{mx + 6:.1f}" y2="{Y(mx) - 4:.1f}" stroke="{GREEN}" stroke-width="2.5" '
+             f'stroke-dasharray="5 4" marker-end="url(#avA)"/>')
+    for x, y in ((ax, ay), (bx, by)):
+        b.append(f'<circle cx="{x}" cy="{y:.1f}" r="6.5" fill="#fff" stroke="{INK}" stroke-width="2.5"/>')
+    b.append(f'<circle cx="{mx:.1f}" cy="{Y(mx):.1f}" r="7" fill="{GREEN}" stroke="#fff" stroke-width="2"/>')
+    b.append(t(ax - 14, ay + 12, "update 1,500", 13.5, INK, "end", 700))
+    b.append(t(bx + 14, by + 12, "update 2,000 (end)", 13.5, INK, "start", 700))
+    b.append(t(mx, 226, "averaged: 25% of the way back", 14, GREEN, "middle", 700))
+    b.append(t(mx, 244, "+1.18% on test seeds 1–5", 13, MUTED, "middle"))
+    b.append(t(20, 24, "constant learning rate: the weights keep bouncing across the valley", 13.5, MUTED))
+    b.append(t(20, 42, "(higher on the page = higher loss)", 12.5, MUTED))
+    return svg(W, H, b, "Cartoon: at a constant learning rate the weights bounce across a valley; moving the final weights a "
+                        "quarter of the way back toward the update-1,500 weights lands lower")
+
+
+def prevhead():
+    W, H = 720, 338
+    b = ["<defs>" + tip("phA", GREEN) + tip("phB", LIGHTG) + "</defs>"]
+    X = lambda i: 215 + i * 88
+
+    def row(y, words, arcs, title, sub, faint=()):
+        for i, w in enumerate(words):
+            last = w == "?"
+            fill, stroke = ("#fff", GREEN) if last else ("#F1F3F6", "#CDD2DA")
+            dash = ' stroke-dasharray="4 3"' if last else ""
+            b.append(f'<rect x="{X(i) - 37}" y="{y}" width="74" height="30" rx="6" fill="{fill}" stroke="{stroke}"{dash}/>')
+            b.append(t(X(i), y + 20, w, 14.5, GREEN if last else INK, "middle", 600))
+        for (a, c), col, mk in [(arc, GREEN, "phA") for arc in arcs] + [(arc, LIGHTG, "phB") for arc in faint]:
+            x1, x2 = X(a), X(c)
+            h = 16 + 0.12 * (x1 - x2)
+            dash = ' stroke-dasharray="4 3"' if col == LIGHTG else ""
+            b.append(f'<path d="M{x1 - 10} {y - 1} C {x1 - 10} {y - h:.1f} {x2 + 10} {y - h:.1f} {x2 + 10} {y - 3}" fill="none" '
+                     f'stroke="{col}" stroke-width="2.2"{dash} marker-end="url(#{mk})"/>')
+        b.append(t(14, y + 12, title, 14.5, GREEN, weight=700))
+        b.append(t(14, y + 30, sub, 13, MUTED))
+
+    words = ["The", "cat", "sat", "on", "the", "mat"]
+    row(72, words, [(i, i - 1) for i in range(1, 6)], "previous-token head", "built at update 250")
+    row(172, words, [(i, i - 2) for i in range(2, 6)], "two-back head", "update 500")
+    row(278, ["Harry", "Potter", "said", "…", "Harry", "?"], [(4, 1)], "induction head", "seed 6, update 1,000", faint=[(1, 0)])
+    b.append(t(X(5), 330, "predicts “Potter”", 13.5, GREEN, "middle", 700))
+    return svg(W, H, b, "Attention patterns: a previous-token head looks one word back, a two-back head two words back, and an "
+                        "induction head finds what came after the last copy of the current word")
+
+
+def scoreboard():
+    W, H, x0, x1, lo, hi = 720, 356, 20, 700, -500, 700
+    X = lambda v: x0 + (x1 - x0) * (v - lo) / (hi - lo)
+    Z = X(0)
+    neg = lambda s: s.replace("-", "−")
+    b = []
+    for v in (-400, -200, 200, 400, 600):
+        b.append(f'<line x1="{X(v):.1f}" x2="{X(v):.1f}" y1="40" y2="312" stroke="{GRID}" stroke-width="1"/>')
+        b.append(t(X(v), 328, neg(f"{v:+,}"), 12.5, MUTED, "middle"))
+    b.append(t(Z, 328, "0", 12.5, MUTED, "middle"))
+    b.append(f'<line x1="{Z:.1f}" x2="{Z:.1f}" y1="40" y2="312" stroke="{INK}" stroke-width="1.5"/>')
+    groups = (
+        ("Part 3 test · small GPT · seeds 6–8", (("Claude", 632, "+8.5%", GREEN), ("jump rule", 92, "+1.9%", PURPLE))),
+        ("Part 4 practice · GPT-3 Small · seed 301", (("Claude", 212, "+3.7%", GREEN), ("jump rule", -440, "−9.7%", PURPLE))),
+        ("Part 4 test, locked · GPT-3 Small · seed 11", (("Claude", -235, "−4.7%", GREEN), ("jump rule", -469, "−11.1%", PURPLE))),
+        ("Part 4 rerun, post hoc · seed 11 · bug fixed + more effort", (("Claude, rerun", -282, "−6.3%", LIGHTG),)),
+    )
+    y = 52
+    for heading, bars in groups:
+        b.append(th(x0, y, heading, 13.5, INK, weight=700))
+        y += 8
+        for name, v, pct, col in bars:
+            xa, xb = sorted((Z, X(v)))
+            num = neg(f"{v:+,}")
+            b.append(f'<rect x="{xa:.1f}" y="{y}" width="{xb - xa:.1f}" height="17" rx="3" fill="{col}">'
+                     f'<title>{name}: {num} updates sooner, {pct} final perplexity</title></rect>')
+            lab, inside = f"{num} · {pct}", (xb - xa) > 110
+            ink = INK if col == LIGHTG else "#fff"
+            if v >= 0:
+                b.append(t(X(v) - 6, y + 13, lab, 12.5, ink, "end", 700) if inside else t(X(v) + 6, y + 13, lab, 12.5, INK, "start", 700))
+                b.append(t(Z - 8, y + 13, name, 13, col, "end", 700))
+            else:
+                b.append(t(X(v) + 6, y + 13, lab, 12.5, ink, "start", 700) if inside else t(X(v) - 6, y + 13, lab, 12.5, INK, "end", 700))
+                b.append(t(Z + 8, y + 13, name, 13, GREEN if col == LIGHTG else col, "start", 700))
+            y += 23
+        y += 22
+    b.append(t(360, 348, "updates sooner than plain AdamW, same seed (right = better); % = final perplexity gain", 13, MUTED, "middle"))
+    return svg(W, H, b, "Updates sooner than plain AdamW: Part 3 test Claude +632, rule +92; Part 4 practice Claude +212, rule -440; "
+                        "Part 4 test Claude -235, rule -469; Part 4 rerun Claude -282")
+
+
 html = html.replace("<!--SVG twin-->", twin()).replace("<!--SVG sooner-->", sooner()).replace("<!--SVG head-->", head())
+for name, fn in (("gradjump", gradjump), ("speed", speed), ("twoways", twoways), ("judge", judge), ("averaging", averaging),
+                 ("prevhead", prevhead), ("scoreboard", scoreboard)):
+    html = html.replace(f"<!--SVG {name}-->", fn())
 
 alts = {4: "Panel 1, motivation", 5: "Panel 2, setup", 6: "Panel 3, method", 7: "Panel 4, do edits last",
         8: "Panel 5, gains with a judge", 9: "Panel 6, 632 updates sooner", 10: "Panel 7, GPT-3 Small",
