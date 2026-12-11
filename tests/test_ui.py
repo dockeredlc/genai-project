@@ -84,7 +84,7 @@ def test_server_endpoints(tmp_path: Path) -> None:
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(req)
         assert e.value.code == 403 and '"codex"' in cfg.read_text()
-        assert b"TA-WSP Editor" in urllib.request.urlopen(base + "/").read()
+        assert b"TA-WSP Editor" in urllib.request.urlopen(base + "/full").read()  # the detailed page (/ is the simple one)
     finally:
         httpd.shutdown()
 
@@ -474,3 +474,21 @@ def test_team_live_reads_a_snapshot_named_with_a_windows_carriage_return(tmp_pat
     t = TeamLive(_plan_repo(repo), start=False)
     t._fetch()
     assert [o["who"] for o in t.others] == ["Win Teammate"] and t.fetch_error is None
+
+
+def test_the_front_page_is_the_simple_one_and_the_detailed_page_stays(tmp_path: Path) -> None:
+    """/ is the simple page (what runs now, what we found, what is next); /full keeps the detailed one."""
+    plan = _plan_repo(tmp_path)
+    st = State(tmp_path / "runs", tmp_path / "configs" / "wt2_main.json", tmp_path / "protocol" / "frozen_protocol.json")
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), type("H", (Handler,), {"state": st, "plan": plan}))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        front = urllib.request.urlopen(base + "/").read().decode()
+        full = urllib.request.urlopen(base + "/full").read().decode()
+        assert "/api/simple" in front and "detailed view" in front and "/api/simple" not in full
+        d = json.load(urllib.request.urlopen(base + "/api/simple"))
+        assert d["next"] and [f["part"] for f in d["found"]] == ["Part 4"]  # nothing else has results in this folder
+        assert d["live"] is None and d["session_runs"]["practice"] == ["claude_steer", "rule_steer"]
+    finally:
+        httpd.shutdown()

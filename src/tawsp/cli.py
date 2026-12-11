@@ -141,6 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--caps", default="0.1,0.2,0.4,1.0", help="edit caps rho (fractions of each matrix's norm)")
     p.add_argument("--every", default="500,250,100", help="updates between pushes")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--report-only", action="store_true", help="run nothing; rebuild the report from finished runs")
 
     p = sub.add_parser("steer-report", help="Part 3: updates sooner than plain AdamW, final scores, compute, pushes and alarms")
     _common(p)
@@ -180,7 +181,10 @@ def main(argv: list[str] | None = None) -> int:
 
         c = prepare_corpus(cfg.data)
         m = c.manifest
-        _print({"splits": m["splits"], "validation_split": {k: v for k, v in m.get("validation_split", {}).items() if k != "articles"}, "fingerprint": m["fingerprint"]})
+        if m.get("pipeline") == "shards":  # Part 4: FineWeb token shards
+            _print({k: m[k] for k in ("shard_repo", "dataset_revision", "train_files", "train_tokens", "eval_tokens", "fingerprint")})
+        else:
+            _print({"splits": m["splits"], "validation_split": {k: v for k, v in m.get("validation_split", {}).items() if k != "articles"}, "fingerprint": m["fingerprint"]})
     elif args.cmd == "selftest":
         from .experiments import study_root
         from .selftest import run_selftest
@@ -302,7 +306,8 @@ def main(argv: list[str] | None = None) -> int:
         from .steer_report import ceiling_markdown
 
         rep = run_steer_ceiling(cfg, parse_seed_list(args.seeds), [float(x) for x in args.caps.split(",")],
-                                [int(x) for x in args.every.split(",")], out_root=args.out_root, force=args.force)
+                                [int(x) for x in args.every.split(",")], out_root=args.out_root, force=args.force,
+                                report_only=args.report_only)
         print(ceiling_markdown(rep))
     elif args.cmd == "steer-report":
         from .experiments import study_root

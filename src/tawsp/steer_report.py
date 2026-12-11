@@ -27,6 +27,18 @@ MEASURING_RULE = """How "updates sooner" is measured (fixed before any Part 3 re
 - updates sooner = AdamW's reach(q) minus the run's reach(q). For a run that ends better than plain training, this is
   how much earlier it reached plain training's final quality and stayed there; for one that ends worse, it is
   negative: how far behind plain training it finished."""
+SECOND_READING = ("Second reading, shown next to the rule's number: the same rule, except that at an update with a push "
+                  "it reads the value just before the push instead of right after it. Right after a push the model is "
+                  "briefly knocked off balance and recovers within 50 updates, so the rule's number makes frequent "
+                  "pushes look worse than they are.")
+LADDER_RULE = """How "plain AdamW needs N updates to match" is measured (Part 4; fixed before any Part 4 result):
+- plain AdamW also trains for 0.5, 1.5 and 2 times the run length on the same seed, each run with its own full
+  learning-rate schedule (warmup, then cosine decay to the end of that length);
+- each length's final held-out loss on the audit text; made non-increasing in the length (a longer run is never
+  counted as worse), then joined piecewise-linearly against log(length);
+- plain AdamW needs N updates = the length at which that line reaches the run's final audit loss. Past 2 times the
+  run length (or below 0.5 times) it is only a bound, reported as such;
+- the speedup is N divided by the run length: 1.4 means plain AdamW needs 40% more updates to get as good."""
 SMOOTH = 3  # evaluations in the trailing mean
 STEER_CONDITIONS = ("rule_steer", "claude_steer")
 PLAIN_SECTIONS = ("data", "model", "optim")  # must match between a run and its AdamW reference
@@ -36,12 +48,14 @@ PLAIN_TRAIN_KEYS = ("total_steps", "batch_size", "micro_batch_size", "eval_batch
 
 # ----------------------------------------------------------------------------- the measuring rule
 
-def curve(rows: list[dict[str, Any]], key: str) -> tuple[list[int], list[float]]:
-    """One value per evaluated update; a later row at the same update (after a push) replaces the earlier one."""
+def curve(rows: list[dict[str, Any]], key: str, before_push: bool = False) -> tuple[list[int], list[float]]:
+    """One value per evaluated update. By the rule, a later row at the same update (after a push) replaces the earlier
+    one. ``before_push`` is the second reading shown next to it: it keeps the value just before the push instead (right
+    after a push the model is briefly knocked off balance, and it recovers within 50 updates)."""
     last: dict[int, float] = {}
     for r in rows:
         v = r.get(key)
-        if v is not None:
+        if v is not None and not (before_push and r.get("phase") == "post_round"):
             last[int(r["step"])] = float(v)
     steps = sorted(last)
     return steps, [last[s] for s in steps]
@@ -64,9 +78,10 @@ def reach(steps: list[int], sm: list[float], q: float) -> float | None:
     return float(s0 + (v0 - q) / (v0 - v1) * (s1 - s0)) if v0 != v1 else float(s1)
 
 
-def lead(run_rows: list[dict[str, Any]], adamw_rows: list[dict[str, Any]], key: str = "audit_nll") -> dict[str, Any]:
-    rs, rv = curve(run_rows, key)
-    as_, av = curve(adamw_rows, key)
+def lead(run_rows: list[dict[str, Any]], adamw_rows: list[dict[str, Any]], key: str = "audit_nll",
+         before_push: bool = False) -> dict[str, Any]:
+    rs, rv = curve(run_rows, key, before_push)
+    as_, av = curve(adamw_rows, key, before_push)
     if not rv or not av or rs[-1] != as_[-1]:
         return {"available": False, "why": "the run and plain AdamW do not end at the same update"}
     r_sm, a_sm = smoothed(rv), smoothed(av)
@@ -120,6 +135,37 @@ def _summarise(values: dict[int, float]) -> dict[str, Any]:
     return st
 
 
+def ladder_points(adamw_root: Path, seed: int) -> list[tuple[float, float]]:
+    """Part 4: (length as a multiple of the run length, final audit loss) of plain AdamW on one seed, shortest first."""
+    from .config import LADDER
+
+    pts = []
+    for cond, f in LADDER.items():
+        d = adamw_root / cond / f"seed_{seed}"
+        if (d / "summary.json").exists():
+            pts.append((float(f), float(read_json(d / "summary.json")["final"]["audit_nll"])))
+    return sorted(pts)
+
+
+def matching_length(pts: list[tuple[float, float]], loss: float) -> dict[str, Any]:
+    """The length (multiple of the run length) at which plain AdamW's final audit loss reaches ``loss`` (LADDER_RULE).
+    ``bound``: None (inside the measured lengths), "more than" (better than the longest) or "at most" (worse than the
+    shortest)."""
+    f = [p[0] for p in pts]
+    y = np.minimum.accumulate([p[1] for p in pts]).tolist()
+    if loss > y[0]:
+        return {"ratio": f[0], "bound": "at most"}
+    if loss < y[-1]:
+        return {"ratio": f[-1], "bound": "more than"}
+    for i in range(len(f)):
+        if y[i] == loss:  # the shortest length that gets there
+            return {"ratio": f[i], "bound": None}
+        if i + 1 < len(f) and y[i] > loss > y[i + 1]:
+            t = (y[i] - loss) / (y[i] - y[i + 1])
+            return {"ratio": float(math.exp(math.log(f[i]) + t * (math.log(f[i + 1]) - math.log(f[i])))), "bound": None}
+    raise AssertionError("unreachable: loss is within the measured range")
+
+
 def method_rows(root: Path, adamw_root: Path, condition: str) -> dict[str, Any]:
     """Every seed of one steering condition against plain AdamW on the same seed."""
     runs, plain = _runs(root, condition), _runs(adamw_root, "adamw")
@@ -137,6 +183,7 @@ def method_rows(root: Path, adamw_root: Path, condition: str) -> dict[str, Any]:
         ed = (summ.get("ledger") or {}).get("editor") or {}
         per_seed[s] = {
             "audit": lead(rows, arows, "audit_nll"),
+            "audit_before_push": lead(rows, arows, "audit_nll", before_push=True),
             "selection": lead(rows, arows, "sel_nll"),
             "final_audit_nll": summ["final"]["audit_nll"],
             "adamw_final_audit_nll": asumm["final"]["audit_nll"],
@@ -153,11 +200,22 @@ def method_rows(root: Path, adamw_root: Path, condition: str) -> dict[str, Any]:
             "editor_usd": ed.get("usd", 0.0),
             "editor_output_tokens": ed.get("output_tokens", 0.0),
         }
+        pts = ladder_points(adamw_root, s)
+        if len(pts) >= 3 and any(f == 1.0 for f, _ in pts):  # Part 4: plain AdamW at several lengths on this seed
+            T = int(summ["final"]["step"])
+            m = matching_length(pts, summ["final"]["audit_nll"])
+            per_seed[s]["plain_needs"] = {**m, "updates": round(m["ratio"] * T), "run_updates": T, "ladder": pts}
     ok = {s: r for s, r in per_seed.items() if r["audit"].get("available")}
     sooner = {s: r["audit"]["updates_sooner"] for s, r in ok.items()}
     net = {s: r["audit"]["updates_sooner"] - r["extra_compute_updates"] for s, r in ok.items()}
     sel = {s: r["selection"]["updates_sooner"] for s, r in per_seed.items() if r["selection"].get("available")}
+    bp = {s: r["audit_before_push"] for s, r in per_seed.items() if r["audit_before_push"].get("available")}
+    lad = {s: r["plain_needs"] for s, r in per_seed.items() if r.get("plain_needs")}
+    ladder = ({"speedup_minus_1": _summarise({s: v["ratio"] - 1.0 for s, v in lad.items()}),
+               "bounds": {s: v["bound"] for s, v in lad.items() if v["bound"]},
+               "updates": {s: v["updates"] for s, v in lad.items()}} if lad else None)
     return {
+        **({"plain_needs": ladder} if ladder else {}),
         "condition": condition,
         "seeds": sorted(per_seed),
         "diverged_seeds": _diverged(root, condition),
@@ -165,6 +223,8 @@ def method_rows(root: Path, adamw_root: Path, condition: str) -> dict[str, Any]:
         "updates_sooner": _summarise(sooner),
         "net_updates_sooner": _summarise(net),
         "updates_sooner_selection_text": _summarise(sel),
+        "updates_sooner_before_push": _summarise({s: r["updates_sooner"] for s, r in bp.items()}),
+        "ends_better_before_push": sum(1 for r in bp.values() if r["ends_better"]),
         "final_gain_nll": _summarise({s: r["final_gain_nll"] for s, r in per_seed.items()}),
         "final_rel_ppl": _summarise({s: r["final_rel_ppl"] for s, r in per_seed.items()}),
         "ends_better": sum(1 for r in ok.values() if r["audit"]["ends_better"]),
@@ -211,7 +271,9 @@ def steer_report(root: str | Path, adamw_root: str | Path | None = None, rule_ro
         a = {s: r["audit"]["updates_sooner"] for s, r in methods["claude_steer"]["per_seed"].items() if r["audit"].get("available")}
         b = {s: r["audit"]["updates_sooner"] for s, r in methods["rule_steer"]["per_seed"].items() if r["audit"].get("available")}
         pair = paired(a, b)  # positive = Claude sooner than the rule
+    has_ladder = any(m.get("plain_needs") for m in methods.values())
     return {"root": str(root), "adamw_root": str(aroot), "rule_root": str(where["rule_steer"]), "rule": MEASURING_RULE, "methods": methods,
+            **({"ladder_rule": LADDER_RULE} if has_ladder else {}),
             "claude_vs_rule_updates_sooner": pair, "watcher_calibration": watcher_calibration(aroot)}
 
 
@@ -228,11 +290,15 @@ def ceiling_report(base_root: str | Path, combo_roots: dict[str, str | Path]) ->
         rows.append({"combo": name, "rho": (cfg or {}).get("edit", {}).get("rho"),
                      "every": (cfg or {}).get("steer", {}).get("every"), **{k: m[k] for k in (
                          "seeds", "diverged_seeds", "problems", "updates_sooner", "net_updates_sooner", "final_gain_nll",
-                         "final_rel_ppl", "ends_better", "pushes", "per_seed")}})
-    best = max((x for x in rows if x["updates_sooner"].get("mean") is not None),
-               key=lambda x: x["updates_sooner"]["mean"], default=None)
-    return {"base_root": str(base_root), "rule": MEASURING_RULE, "rows": rows,
-            "best": best["combo"] if best else None, "watcher_calibration": watcher_calibration(Path(base_root))}
+                         "final_rel_ppl", "ends_better", "pushes", "per_seed", "updates_sooner_before_push",
+                         "ends_better_before_push")}})
+    def best_by(k: str) -> str | None:
+        b = max((x for x in rows if (x.get(k) or {}).get("mean") is not None), key=lambda x: x[k]["mean"], default=None)
+        return b["combo"] if b else None
+
+    return {"base_root": str(base_root), "rule": MEASURING_RULE, "second_reading": SECOND_READING, "rows": rows,
+            "best": best_by("updates_sooner"), "best_before_push": best_by("updates_sooner_before_push"),
+            "watcher_calibration": watcher_calibration(Path(base_root))}
 
 
 def _ci(st: dict[str, Any], d: int = 0, pct: bool = False) -> str:
@@ -246,13 +312,30 @@ def _ci(st: dict[str, Any], d: int = 0, pct: bool = False) -> str:
 NAMES = {"rule_steer": "Jump rule, pushes kept", "claude_steer": "Claude, pushes kept"}
 
 
+def _needs(m: dict[str, Any]) -> list[str]:
+    """Part 4's line: how many updates plain AdamW needs to match the method's final quality."""
+    pn = m.get("plain_needs")
+    if not pn:
+        return []
+    st = pn["speedup_minus_1"]
+    ci = st.get("ci95")
+    per = ", ".join(f"seed {s}: {'more than ' if b == 'more than' else 'at most ' if b == 'at most' else ''}{u:,}"
+                    for s, u in sorted(pn["updates"].items()) for b in [pn["bounds"].get(s)])
+    return [f"- plain AdamW needs {1 + st['mean']:.2f} times the run length to match it"
+            + (f" [{1 + ci[0]:.2f}, {1 + ci[1]:.2f}]" if ci else "") + f", {st.get('n_positive', 0)}/{st['n']} seeds above 1"
+            + f" ({per} updates)"]
+
+
 def to_markdown(rep: dict[str, Any]) -> str:
-    lines = ["# Part 3: can Claude reach plain training's final quality sooner?", "", rep["rule"].strip(), ""]
+    title = ("# Part 4: does Claude's win hold for GPT-3 Small?" if rep.get("ladder_rule")
+             else "# Part 3: can Claude reach plain training's final quality sooner?")
+    lines = [title, "", *([rep["ladder_rule"].strip(), ""] if rep.get("ladder_rule") else []), rep["rule"].strip(), ""]
     for c, m in rep["methods"].items():
-        lines += [f"## {NAMES.get(c, c)} ({len(m['seeds'])} seeds)", "",
+        lines += [f"## {NAMES.get(c, c)} ({len(m['seeds'])} seeds)", "", *_needs(m),
                   f"- updates sooner (audit text): {_ci(m['updates_sooner'])}",
                   f"- after subtracting its extra compute: {_ci(m['net_updates_sooner'])}",
                   f"- updates sooner (selection text): {_ci(m['updates_sooner_selection_text'])}",
+                  f"- updates sooner, checked just before each push: {_ci(m['updates_sooner_before_push'])}",
                   f"- final perplexity vs plain AdamW: {_ci(m['final_rel_ppl'], 2, pct=True)}",
                   f"- ended better than plain AdamW on {m['ends_better']} of {len(m['seeds'])} seeds"
                   + (f"; diverged on seeds {m['diverged_seeds']}" if m["diverged_seeds"] else ""),
@@ -271,16 +354,19 @@ def to_markdown(rep: dict[str, Any]) -> str:
 
 def ceiling_markdown(rep: dict[str, Any]) -> str:
     lines = ["# Part 3, step 1: how much room is there? (the rule alone)", "", rep["rule"].strip(), "",
-             "| cap | push every | updates sooner (audit) | net of compute | final perplexity vs AdamW | ended better |",
+             rep.get("second_reading") or SECOND_READING, "",
+             "| cap | push every | updates sooner, checked just before each push | updates sooner (the rule) | "
+             "final perplexity vs AdamW | ended better (just before / the rule) |",
              "|---|---|---|---|---|---|"]
     for r in sorted(rep["rows"], key=lambda x: (x["every"] or 0, x["rho"] or 0)):
         if r["rho"] is None:
             continue
         div = f" ({len(r['diverged_seeds'])} diverged)" if r["diverged_seeds"] else ""
-        lines.append(f"| {r['rho'] * 100:.0f}% | {r['every']} | {_ci(r['updates_sooner'])}{div} | {_ci(r['net_updates_sooner'])} | "
-                     f"{_ci(r['final_rel_ppl'], 2, pct=True)} | {r['ends_better']}/{len(r['seeds'])} |")
+        lines.append(f"| {r['rho'] * 100:.0f}% | {r['every']} | {_ci(r.get('updates_sooner_before_push') or {})}{div} | "
+                     f"{_ci(r['updates_sooner'])} | {_ci(r['final_rel_ppl'], 2, pct=True)} | "
+                     f"{r.get('ends_better_before_push', '?')} / {r['ends_better']} of {len(r['seeds'])} |")
     if rep.get("best"):
-        lines += ["", f"Most updates sooner: {rep['best']}."]
+        lines += ["", f"Most updates sooner, checked just before each push: {rep.get('best_before_push')}; by the rule: {rep['best']}."]
     w = rep.get("watcher_calibration") or {}
     if w.get("n"):
         lines += ["", f"Watcher on plain training (no pushes): the training loss rose by at most {w['max']:+.4f} over "

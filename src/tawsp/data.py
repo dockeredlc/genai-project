@@ -13,6 +13,10 @@ Two preprocessing pipelines share one cache format:
   ``run_clm_no_trainer``'s preprocessing as used by NiNo's ``train_lm.py``: per-row
   tokenization truncated to 1024 tokens, then ``group_texts`` over map batches of
   1000 rows, dropping each batch's remainder.
+* ``shards`` (Part 4, GPT-3 Small on FineWeb). Pre-tokenized GPT-2 token shards
+  (100M tokens each), pinned by revision and read straight from disk (memory-mapped):
+  the training text is the shards end to end, cut into ``context`` blocks. The
+  held-out sets (selection, audit, test) are whole documents from the validation shard.
 
 Every random draw is a pure function of ``(seed, purpose, step, ...)``. The batch
 consumed by update k never depends on what other branches did.
@@ -107,6 +111,157 @@ def fetch_tokenizer(cfg: DataConfig) -> Path:
         GPT2_TOKENIZER_URL.format(rev=cfg.tokenizer_revision),
         Path(cfg.cache_dir) / "tokenizer" / cfg.tokenizer_revision / "tokenizer.json",
     )
+
+
+# --------------------------------------------------------------------------- Part 4: pre-tokenized token shards
+
+SHARD_URL = "https://huggingface.co/datasets/{repo}/resolve/{rev}/{file}"
+SHARD_MAGIC, SHARD_VERSION, SHARD_HEADER_INTS = 20240520, 1, 256  # the llm.c / modded-nanogpt .bin format
+EOT = 50256  # GPT-2 <|endoftext|>; every FineWeb document starts with it
+
+
+def shard_files(cfg: DataConfig) -> dict[str, list[str]]:
+    """File names in kjj0/fineweb10B-gpt2 (FineWeb's 10B-token sample, GPT-2 tokens, 103 training shards)."""
+    return {"train": [f"fineweb_train_{i:06d}.bin" for i in range(1, int(cfg.train_shards) + 1)],
+            "validation": ["fineweb_val_000000.bin"]}
+
+
+def shard_tokens(path: str | Path) -> np.memmap:
+    """A shard's tokens, memory-mapped (uint16), after checking its header and size."""
+    path = Path(path)
+    header = np.fromfile(path, dtype=np.int32, count=SHARD_HEADER_INTS)
+    if header.size < 3 or int(header[0]) != SHARD_MAGIC or int(header[1]) != SHARD_VERSION:
+        raise RuntimeError(f"{path} is not a GPT-2 token shard (bad header)")
+    n = int(header[2])
+    expect = SHARD_HEADER_INTS * 4 + 2 * n
+    if path.stat().st_size != expect:
+        raise RuntimeError(f"{path} has {path.stat().st_size} bytes, expected {expect}: delete it to download it again")
+    return np.memmap(path, dtype=np.uint16, mode="r", offset=SHARD_HEADER_INTS * 4, shape=(n,))
+
+
+def fetch_shards(cfg: DataConfig) -> dict[str, list[Path]]:
+    if not cfg.shard_repo or int(cfg.train_shards) < 1 or int(cfg.eval_tokens) < 1:
+        raise ValueError("pipeline 'shards' needs data.shard_repo, data.train_shards >= 1 and data.eval_tokens >= 1")
+    d = Path(cfg.cache_dir) / "raw" / cfg.shard_repo.replace("/", "__") / cfg.dataset_revision
+    todo = [(split, f) for split, fs in shard_files(cfg).items() for f in fs]
+
+    def get(item: tuple[str, str]) -> Path:
+        return _download(SHARD_URL.format(repo=cfg.shard_repo, rev=cfg.dataset_revision, file=item[1]), d / item[1])
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(4) as ex:
+        paths = list(ex.map(get, todo))
+    out: dict[str, list[Path]] = {}
+    for (split, _), path in zip(todo, paths):
+        shard_tokens(path)  # header and size
+        out.setdefault(split, []).append(path)
+    return out
+
+
+class MappedBlocks:
+    """The training text as ``context``-token blocks read straight from the shards on disk: block i is tokens
+    [i*context, (i+1)*context) of the shards laid end to end (each shard's partial last block dropped). It stands in
+    for the (N, context) block tensor of the other pipelines where the code uses one: ``shape``, ``index_select(0,
+    idx)`` and ``[i]``. Nothing is loaded into memory up front."""
+
+    def __init__(self, paths: list[str | Path], context: int):
+        self.paths = [Path(p) for p in paths]
+        self.context = int(context)
+        self._maps = [shard_tokens(p) for p in self.paths]
+        self._starts = np.cumsum([0] + [len(m) // self.context for m in self._maps])
+        self.shape = (int(self._starts[-1]), self.context)
+
+    def _block(self, i: int) -> np.ndarray:
+        if not 0 <= i < self.shape[0]:
+            raise IndexError(f"block {i} out of range [0, {self.shape[0]})")
+        k = int(np.searchsorted(self._starts, i, side="right")) - 1
+        j = i - int(self._starts[k])
+        return np.asarray(self._maps[k][j * self.context:(j + 1) * self.context])
+
+    def index_select(self, dim: int, idx: Any) -> torch.Tensor:
+        if dim != 0:
+            raise ValueError("MappedBlocks selects blocks (dim 0) only")
+        ids = idx.tolist() if hasattr(idx, "tolist") else list(idx)
+        return torch.from_numpy(np.stack([self._block(int(i)) for i in ids]).astype(np.int32))
+
+    def __getitem__(self, i: int) -> torch.Tensor:
+        return torch.from_numpy(self._block(int(i)).astype(np.int32))
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def __getstate__(self) -> dict[str, Any]:  # copies reopen the files instead of copying the maps
+        return {"paths": [str(p) for p in self.paths], "context": self.context}
+
+    def __setstate__(self, st: dict[str, Any]) -> None:
+        self.__init__(st["paths"], st["context"])
+
+
+def shard_eval_streams(val: np.ndarray, eval_tokens: int) -> dict[str, np.ndarray]:
+    """Held-out sets from the validation shard, by whole documents in their order: each document goes to whichever of
+    selection / audit holds fewer tokens until both hold ``eval_tokens``; the following documents make ``test``."""
+    starts = np.flatnonzero(np.asarray(val) == EOT)
+    if len(starts) == 0 or starts[0] != 0:
+        starts = np.concatenate([[0], starts])
+    ends = np.append(starts[1:], len(val))
+    parts: dict[str, list[tuple[int, int]]] = {"selection": [], "audit": [], "test": []}
+    totals = {k: 0 for k in parts}
+    for a, b in zip(starts.tolist(), ends.tolist()):
+        if totals["selection"] < eval_tokens or totals["audit"] < eval_tokens:
+            k = "selection" if totals["selection"] <= totals["audit"] else "audit"
+            if totals[k] >= eval_tokens:
+                k = "audit" if k == "selection" else "selection"
+        elif totals["test"] < eval_tokens:
+            k = "test"
+        else:
+            break
+        parts[k].append((a, b))
+        totals[k] += b - a
+    if min(totals.values()) < eval_tokens:
+        raise RuntimeError(f"the validation shard is too small for three sets of {eval_tokens} tokens")
+    return {k: np.concatenate([np.asarray(val[a:b], dtype=np.int64) for a, b in v]) for k, v in parts.items()}
+
+
+def _prepare_shards(cfg: DataConfig, tok_path: Path, verbose: bool) -> "Corpus":
+    cdir = _cache_dir(cfg)
+    manifest_path = cdir / "manifest.json"
+    files = fetch_shards(cfg)
+    if not manifest_path.exists():
+        t0 = time.time()
+        streams = shard_eval_streams(shard_tokens(files["validation"][0]), int(cfg.eval_tokens))
+        cdir.mkdir(parents=True, exist_ok=True)
+        for name, arr in streams.items():
+            np.save(cdir / f"{name}_stream.npy", arr.astype(np.int32))
+        blocks = MappedBlocks(files["train"], cfg.context)
+        manifest: dict[str, Any] = {
+            "pipeline_version": PIPELINE_VERSION,
+            "dataset": cfg.dataset,
+            "pipeline": "shards",
+            "shard_repo": cfg.shard_repo,
+            "dataset_revision": cfg.dataset_revision,
+            "tokenizer_revision": cfg.tokenizer_revision,
+            "tokenizer_sha256": sha256_file(tok_path),
+            "context": cfg.context,
+            "train_files": [p.name for p in files["train"]],
+            "validation_file": files["validation"][0].name,
+            "source_sha256": {p.name: sha256_file(p) for ps in files.values() for p in ps},
+            "train_blocks": blocks.shape[0],
+            "train_tokens": blocks.shape[0] * cfg.context,
+            "eval_tokens": {k: int(len(v)) for k, v in streams.items()},
+        }
+        manifest["fingerprint"] = sha256_json({k: v for k, v in manifest.items() if k != "fingerprint"})
+        manifest["build_seconds"] = round(time.time() - t0, 1)
+        write_json(manifest_path, manifest)
+        if verbose:
+            print(f"[data] built {cdir} in {manifest['build_seconds']}s")
+    m = read_json(manifest_path)
+    if [p.name for p in files["train"]] != m["train_files"] or m["dataset_revision"] != cfg.dataset_revision:
+        raise RuntimeError(f"cached data at {cdir} does not match the config; delete it to rebuild")
+    evals = {name: stream_to_evalset(name, np.load(cdir / f"{name}_stream.npy").astype(np.int64), cfg.context)
+             for name in ("selection", "audit", "test")}
+    evals["validation"] = evals["selection"]
+    return Corpus(MappedBlocks(files["train"], cfg.context), evals, m, str(tok_path))
 
 
 @lru_cache(maxsize=4)
@@ -232,7 +387,7 @@ def stream_to_evalset(name: str, stream: np.ndarray, context: int, keep_tail: bo
 
 @dataclass
 class Corpus:
-    train_blocks: torch.Tensor  # (N, context) int32, CPU
+    train_blocks: Any  # (N, context) int32 CPU tensor, or MappedBlocks (Part 4's shards)
     evals: dict[str, EvalSet]
     manifest: dict[str, Any]
     tokenizer_path: str
@@ -255,12 +410,16 @@ class Corpus:
 
 def _cache_dir(cfg: DataConfig) -> Path:
     """Cache key covers every setting that changes the processed data (incl. split salt, revisions)."""
-    key = sha256_json({"salt": cfg.split_salt, "data_rev": cfg.dataset_revision, "tok_rev": cfg.tokenizer_revision})[:10]
+    extra = ({"repo": cfg.shard_repo, "shards": cfg.train_shards, "eval_tokens": cfg.eval_tokens}
+             if cfg.pipeline == "shards" else {})  # Part 4 only: every earlier cache keeps its key
+    key = sha256_json({"salt": cfg.split_salt, "data_rev": cfg.dataset_revision, "tok_rev": cfg.tokenizer_revision, **extra})[:10]
     return Path(cfg.cache_dir) / "processed" / f"{cfg.dataset}__{cfg.pipeline}__ctx{cfg.context}__{PIPELINE_VERSION}__{key}"
 
 
 def prepare_corpus(cfg: DataConfig, verbose: bool = True) -> Corpus:
     """Download (pinned), tokenize, split and cache. Idempotent."""
+    if cfg.pipeline == "shards":  # Part 4
+        return _prepare_shards(cfg, fetch_tokenizer(cfg), verbose)
     cdir = _cache_dir(cfg)
     manifest_path = cdir / "manifest.json"
     tok_path = fetch_tokenizer(cfg)

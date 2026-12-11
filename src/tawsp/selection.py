@@ -254,6 +254,9 @@ def run_round(
     return record
 
 
+PUSH_ARRAYS_MAX_BYTES = 256 * 2**20
+
+
 def steer_round(
     trainer: Trainer,
     proposer: Proposer,
@@ -282,7 +285,9 @@ def steer_round(
     ecfg = cfg.edit
     t = trainer.step
     s_t = trainer.snapshot()
-    weights_t = current_weights(trainer.model)
+    # Claude may also edit the position rows the student uses (steer.positions); the rule never does
+    pos_rows = trainer.corpus.context if getattr(cfg.steer, "positions", False) and proposer.name != "jump" else None
+    weights_t = current_weights(trainer.model, pos_rows)
     if archive_dir is not None:
         archive_dir.mkdir(parents=True, exist_ok=True)
     ctx = RoundContext(trainer, cfg, t, round_index, rounds_total, 0, list(history), archive_dir, tag,
@@ -291,13 +296,14 @@ def steer_round(
     proposal = proposer.propose(ctx)
     if not states_equal(s_t, trainer.snapshot()):
         raise RuntimeError(f"proposer '{proposer.name}' modified the trainer state")
+    capped = not (getattr(cfg.steer, "uncapped", False) and proposer.name != "jump")  # the rule always keeps its cap
 
     push: Patch | None = None
     rejected: list[dict[str, Any]] = []
     for p in proposal.patches:
         if p.is_noop:
             continue
-        chk = check_patch(p, weights_t, ecfg)
+        chk = check_patch(p, weights_t, ecfg, capped=capped)
         if push is not None or not chk.ok:
             rejected.append({"patch_id": p.patch_id, "reason": chk.message() if not chk.ok else "one push per round"})
             continue
@@ -309,16 +315,25 @@ def steer_round(
     if push is not None:
         apply_patch(trainer.model, push)
         after = {k: v.detach().cpu() for k, v in trainer.model.state_dict().items()}
-        problems = verify_applied_difference(s_t.model, after, push, trainer.model, ecfg, weights_t)
+        problems = verify_applied_difference(s_t.model, after, push, trainer.model, ecfg, weights_t, capped=capped)
         if problems:  # never keep a change other than the one checked (a harness fault, not the editor's choice)
             trainer.restore(s_t)
             say("push", f"NOT APPLIED: the change did not match the checked push ({'; '.join(problems)[:300]})")
             push = None
     if archive_dir is not None and push is not None and proposer.name != "jump":  # the rule's push is a function of
-        save_patches(archive_dir / "proposals", [push])  # the run, recomputable exactly; not stored (disk)
+        # the run, recomputable exactly; not stored (disk). Part 4: a full-rank push on a 125M-parameter model can be
+        # gigabytes of factors, so above PUSH_ARRAYS_MAX_BYTES only its expressions and sizes are kept (round.json and
+        # the transcript), and a note says so.
+        nbytes = sum(e.B.nbytes + e.A.nbytes for e in push.edits)
+        if nbytes <= PUSH_ARRAYS_MAX_BYTES:
+            save_patches(archive_dir / "proposals", [push])
+        else:
+            write_json(archive_dir / "proposals_not_stored.json", {"bytes": int(nbytes), "limit": PUSH_ARRAYS_MAX_BYTES,
+                                                                   "matrices": push.matrices})
 
     summ = push.summary(weights_t) if push is not None else None
-    share = {m: v / ecfg.rho for m, v in ((summ or {}).get("relative_norms") or {}).items()}
+    rel = {m: float(v) for m, v in ((summ or {}).get("relative_norms") or {}).items()}  # ||dW||_F / ||W||_F
+    share = {m: v / ecfg.rho for m, v in rel.items()}
     last = trainer.train_log[-1] if trainer.train_log else None
     record = {
         "step": t,
@@ -332,6 +347,10 @@ def steer_round(
         "matrices": push.matrices if push is not None else [],
         "share_of_cap": share,
         "max_share_of_cap": max(share.values()) if share else None,
+        "capped": capped,
+        "relative_change": rel,
+        "max_relative_change": max(rel.values()) if rel else None,
+        "mean_relative_change": sum(rel.values()) / len(rel) if rel else None,
         "mean_share_of_cap": sum(share.values()) / len(share) if share else None,
         "rationale": push.meta.get("rationale") if push is not None else None,
         "n_submitted": sum(1 for p in proposal.patches if not p.is_noop),
@@ -345,19 +364,21 @@ def steer_round(
     }
     if push is not None:
         say("push", f"update {t}: {proposer.name} pushed {len(record['matrices'])} matrices, the largest change "
-                    f"{record['max_share_of_cap'] * 100:.0f}% of its cap; kept (no judge, no undo)")
+                    f"{record['max_relative_change'] * 100:.1f}% of its matrix's size"
+                    + ("" if not capped else f" ({record['max_share_of_cap'] * 100:.0f}% of its cap)") + "; kept (no judge, no undo)")
     else:
         say("push", f"update {t}: {proposer.name} passed; training continues unchanged")
     if archive_dir is not None:
         write_json(archive_dir / "round.json", record)
-    record[KEPT_WEIGHTS_KEY] = current_weights(trainer.model)  # in memory only: next round's movement anchor
+    record[KEPT_WEIGHTS_KEY] = current_weights(trainer.model, pos_rows)  # in memory only: next round's movement anchor
     return record
 
 
 def steer_history_entry(record: dict[str, Any]) -> dict[str, Any]:
     """What the editor learns about its own earlier rounds: when it pushed or passed, which matrices, how large, its
     rationale, and whether the watcher called the round. No held-out scores (there are none in steering)."""
-    return {k: record.get(k) for k in ("step", "kind", "pushed", "matrices", "max_share_of_cap", "rationale")}
+    return {k: record.get(k) for k in ("step", "kind", "pushed", "matrices", "max_share_of_cap", "capped",
+                                       "max_relative_change", "rationale")}
 
 
 def history_entry(record: dict[str, Any], reveal: bool = True) -> dict[str, Any]:

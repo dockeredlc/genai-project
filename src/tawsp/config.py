@@ -33,6 +33,13 @@ class DataConfig:
     # Pinned upstream revisions (Hugging Face commit SHAs) for reproducible downloads.
     dataset_revision: str = "b08601e04326c79dfdd32d625aee71d232d685c3"
     tokenizer_revision: str = "607a30d783dfa663caf39e06633721c8d4cfcd7e"
+    # Part 4 (pipeline "shards"): pre-tokenized GPT-2 token shards from a Hugging Face dataset repo (FineWeb:
+    # kjj0/fineweb10B-gpt2, 100M tokens per shard), pinned by dataset_revision. train_shards = how many training
+    # shards to use; eval_tokens = tokens in each held-out set (selection, audit, test), cut from the validation shard
+    # by whole documents. Empty/0 for every other pipeline (left out of the recipe fingerprint).
+    shard_repo: str = ""
+    train_shards: int = 0
+    eval_tokens: int = 0
 
 
 @dataclass
@@ -48,6 +55,9 @@ class ModelConfig:
     dropout: float = 0.1
     layer_norm_eps: float = 1e-5
     init_std: float = 0.02
+    # "manual" (default): attention written out (exactly NiNo's numbers). "sdpa": PyTorch's fused attention kernel,
+    # the same function with different rounding, much faster and smaller on a GPU at long context (Part 4).
+    attention: str = "manual"
 
 
 @dataclass
@@ -63,6 +73,10 @@ class OptimConfig:
     # second pattern never matches, so LayerNorm gains *are* decayed - kept on purpose.
     no_decay: list[str] = field(default_factory=lambda: ["bias", "layer_norm.weight"])
     grad_clip: float = 0.0  # 0 disables (NiNo does not clip)
+    # Part 4 (GPT-3 recipe): the cosine schedule ends at min_lr_ratio * lr instead of 0. fused: PyTorch's fused AdamW
+    # kernel on CUDA (same update, different rounding; the default keeps one fixed per-parameter kernel path).
+    min_lr_ratio: float = 0.0
+    fused: bool = False
 
 
 @dataclass
@@ -79,6 +93,13 @@ class TrainConfig:
     device: str = "auto"
     deterministic: bool = True
     log_every: int = 50
+    # "fp32" (default) or "bf16": matrix products in bfloat16 under autocast on CUDA (Part 4; ignored on CPU/MPS).
+    precision: str = "fp32"
+    # torch.compile the training loss on CUDA (Part 4: faster on a GPU; same function, different rounding).
+    compile: bool = False
+    # Also write the run's resume checkpoint every this many updates (0 = only before editing rounds). Part 4 on Colab:
+    # a session can end at any time, and a plain AdamW run has no rounds. Operational only (not in the recipe).
+    resume_every: int = 0
 
 
 @dataclass
@@ -199,6 +220,18 @@ class SteerConfig:
     # (seeds 1-5, 101-103) the loss 100 updates later was never more than 0.067 above the earlier value.
     alarm_after: int = 100
     alarm_margin: float = 0.0
+    # Claude's pushes have no size cap (the rule keeps edit.rho). Every push's ||dW||_F / ||W||_F is still recorded.
+    uncapped: bool = False
+    gradients: bool = False  # Claude also gets G (probe-batch gradient), GU/GS/GVt, Gavg, and AdamW's m, v and P
+    positions: bool = False  # Claude may also edit the position embeddings it uses ("pos_emb", rows 0..context-1)
+    # Which instructions Claude reads: "part3" (the team's text for the small model) or "part4" (the same text for
+    # GPT-3 Small on FineWeb). Each is checked against the settings it was written for.
+    instructions: str = "part3"
+    # 0 (Part 3): keep the run's weights for the path view every train.log_every updates. Above 0 (Part 4 has 100),
+    # to save memory (a 125M-parameter model's points are 350 MB each): keep only the points a coming round reads, one
+    # per steer.path_every stretch back from the round's update and the one train.log_every before it (see
+    # experiments._path_point_needed; until Nov 27 it kept a fixed grid of multiples of this value, which missed them).
+    path_store_every: int = 0
 
 
 @dataclass
@@ -224,6 +257,7 @@ class Config:
         "editor.codex_extra_args",
         "study.out_dir",
         "train.device",
+        "train.resume_every",
         "editor.request_timeout_s",
         "editor.max_retries",
         "editor.api_retries",
@@ -249,6 +283,15 @@ class Config:
             d["editor"].pop("submissions")
         if not (d.get("steer") or {}).get("every"):  # likewise: steering off (every recipe before Part 3)
             d.pop("steer", None)
+        else:
+            for k in ("uncapped", "gradients", "positions", "path_store_every"):  # likewise: earlier recipes
+                if not d["steer"].get(k):
+                    d["steer"].pop(k, None)
+            if d["steer"].get("instructions") == "part3":
+                d["steer"].pop("instructions")
+        for sec, key, default in _NEW_DEFAULTS:  # Part 4's settings at their defaults: every earlier recipe is unchanged
+            if sec in d and d[sec].get(key, default) == default:
+                d[sec].pop(key, None)
         if "editor" in d and not d["editor"].get("notebook"):  # likewise: no notebook
             d["editor"].pop("notebook", None)
         elif "editor" in d:  # the notebook's exact text is part of the recipe, so a frozen notebook cannot change
@@ -302,6 +345,12 @@ class Config:
             k, v = item.split("=", 1)
             cfg.override(k.strip(), v.strip())
         return cfg
+
+
+# Settings added for Part 4. At these values they change nothing, so they are left out of the recipe fingerprint.
+_NEW_DEFAULTS = (("data", "shard_repo", ""), ("data", "train_shards", 0), ("data", "eval_tokens", 0),
+                 ("model", "attention", "manual"), ("optim", "min_lr_ratio", 0.0), ("optim", "fused", False),
+                 ("train", "precision", "fp32"), ("train", "compile", False))
 
 
 def _merge_into(obj: Any, d: dict[str, Any], prefix: str) -> None:
@@ -367,7 +416,28 @@ CONDITIONS: dict[str, dict[str, Any]] = {
         "horizon": 0,
         "desc": "Random patches selected at h = 0 (selector ablation without API cost).",
     },
+    # Part 4: plain AdamW at other run lengths, each with its own full learning-rate schedule (warmup, then decay to
+    # the end of that length). They say how many updates plain training needs to reach a method's final quality.
+    "adamw_x0.5": {"proposer": None, "horizon": None, "length": 0.5,
+                   "desc": "Ordinary AdamW for half the run length, with its own full schedule (Part 4)."},
+    "adamw_x1.5": {"proposer": None, "horizon": None, "length": 1.5,
+                   "desc": "Ordinary AdamW for 1.5 times the run length, with its own full schedule (Part 4)."},
+    "adamw_x2": {"proposer": None, "horizon": None, "length": 2.0,
+                 "desc": "Ordinary AdamW for twice the run length, with its own full schedule (Part 4)."},
 }
+LADDER = {"adamw_x0.5": 0.5, "adamw": 1.0, "adamw_x1.5": 1.5, "adamw_x2": 2.0}  # Part 4: plain AdamW by run length
+
+
+def condition_config(cfg: Config, condition: str) -> Config:
+    """The settings a condition's run trains with. Part 4's plain-AdamW lengths change the run length and nothing else
+    (their learning-rate schedule stretches with it); every other condition trains with ``cfg`` itself."""
+    f = CONDITIONS[condition].get("length")
+    if not f:
+        return cfg
+    c = cfg.copy()
+    c.train.total_steps = int(round(cfg.train.total_steps * float(f)))
+    c.train.snapshot_steps = []
+    return c
 
 CORE_CONDITIONS = [
     "adamw",

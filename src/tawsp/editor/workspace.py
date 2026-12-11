@@ -36,8 +36,8 @@ import torch
 import torch.nn.functional as F
 
 from ..data import load_tokenizer, probe_indices
-from ..expr import LANGUAGE_REFERENCE, ExprError, evaluate_array
-from ..model import editable_matrices, matrix_role
+from ..expr import LANGUAGE_REFERENCE, MAX_ELEMS, MAX_EXPR_CHARS, ExprError, evaluate_array
+from ..model import POSITION_MATRIX, editable_matrices, matrix_role
 from ..patches import MatrixEdit, Patch, PatchCheck, check_patch, rescale_edit
 from ..utils import DeviceTimer, write_json
 
@@ -263,6 +263,38 @@ STEER_SUBMIT_NOTE = (
     "Include a short rationale saying what you expect the push to do, so later rounds can check it on the loss curve."
 )
 STEER_FINISH_NOTE = "End this round without a push (a pass). Training continues unchanged until the next round."
+# Part 3: tools the editor does not get in steering rounds. The quick test (probe_patch) measures a push right after it
+# is applied, when the model is briefly knocked off balance, so it makes every push look harmful.
+STEER_OFF_TOOLS = ("probe_patch",)
+# Part 3: extra formula functions and a longer formula limit (hand-built circuits, e.g. sinusoidal position codes,
+# need sin/cos; without them the editor spelled out Taylor series and ran past Part 1's 4,000 characters). pi() exists.
+STEER_FUNCS = ("sin", "cos")
+# Part 3: the parameters the editor cannot edit are NOT frozen: ordinary training updates them every step. (Part 1's tool
+# text says "frozen"; its lock holds that text, so only Part 3 gets the correct wording.)
+STEER_UNEDITABLE_DESC = "plus a summary of the parameters you cannot edit (ordinary training still updates them every step)"
+STEER_UNEDITABLE_NOTE = ("You cannot edit these parameters, but they are not frozen: ordinary training keeps updating them "
+                         "every step, like all the others.")
+STEER_MAX_EXPR_CHARS = 16000
+# Part 4 (GPT-3 Small): above this many entries a matrix's singular values for the overview are computed without its
+# singular vectors (much faster for 768 x 3072); below it (every matrix of the small model) nothing changes.
+SV_ONLY_ABOVE = 1 << 18
+# activation_stats keeps every layer's attention probabilities for a sub-batch; at 2,048 tokens that is 200 MB per
+# sequence for GPT-3 Small, so the sub-batch shrinks to stay under this (the small model keeps eval_batch_size).
+ACT_CACHE_BYTES = 4 * 2**30
+
+
+class _LazyEnv(dict):
+    """Expression variables computed on first use (SVDs of large matrices are not free). Every name is listed from
+    the start, so the language's messages (available names) are the same as with all values computed."""
+
+    def __init__(self, eager: dict[str, Any], lazy: dict[str, Callable[[], Any]]):
+        super().__init__({**eager, **{k: None for k in lazy}})
+        self._lazy = dict(lazy)
+
+    def __getitem__(self, k: str) -> Any:
+        if k in self._lazy:
+            super().__setitem__(k, self._lazy.pop(k)())
+        return super().__getitem__(k)
 
 INSPECTION_TOOLS = {
     "get_path",
@@ -397,7 +429,7 @@ def _tool_line(name: str, args: Any, result: dict[str, Any], is_error: bool, ste
     target = a.get("matrix") or a.get("name")
     what = {
         "get_training_diagnostics": "looks at the training curve and optimizer settings",
-        "list_matrices": "lists the 18 editable matrices",
+        "list_matrices": "lists the editable matrices",
         "get_movement": f"looks at how {target or 'every matrix'} moved since the last round",
         "get_path": f"looks at the weight path of {target or 'every matrix'}, stretch by stretch",
         "matrix_stats": f"looks at statistics of {target or 'a matrix'}",
@@ -430,15 +462,29 @@ class EditorWorkspace:
         self._decode: Callable[[list[int]], str] | None = (
             (lambda ids, _p=tok_path: load_tokenizer(_p).decode([int(i) for i in ids])) if tok_path else None
         )
+        # Part 4 (float16 on a T4): the trainer's gradient scale, so the probe gradient survives float16 as well
+        sc = getattr(tr, "scaler", None)
+        self._amp_scale = float(sc.get_scale()) if sc is not None else 1.0
+        if tr.device.type == "cuda":
+            torch.cuda.empty_cache()  # training's cached blocks, before the round's own copies are made
         # private copy of the student: probes can never touch the trainer
         self.model = copy.deepcopy(tr.model).eval()
         for p in self.model.parameters():
             p.requires_grad_(False)
+        # Part 3 switches (Claude steering only): edit the position embeddings; see gradients and AdamW's state
+        steering, sc = bool(getattr(ctx, "steer", False)), getattr(self.cfg, "steer", None)
+        self.positions = steering and bool(getattr(sc, "positions", False))
+        self.gradients = steering and bool(getattr(sc, "gradients", False))
         self._mats = editable_matrices(self.model)
+        if self.positions:  # the position-embedding rows the student uses, as one more editable matrix
+            self._mats[POSITION_MATRIX] = self.model.wpe.weight[: self.context_len]
         self._base = {n: p.detach().clone() for n, p in self._mats.items()}
         self.weights = {n: p.detach().cpu().double().numpy() for n, p in self._mats.items()}
         self.caps = {n: self.ecfg.rho * float(np.linalg.norm(W)) for n, W in self.weights.items()}
         self._svd: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._sv: dict[str, np.ndarray] = {}
+        # expressions may build arrays up to 4 times the largest editable matrix (never less than the language's limit)
+        self.max_elems = max(MAX_ELEMS, 4 * max(W.size for W in self.weights.values()))
         n_blocks = self.train_blocks.shape[0]
         self.probe_idx = [
             probe_indices(n_blocks, self.ecfg.probe_batch_size, tr.seed, "editor-probe", ctx.step, j)
@@ -476,6 +522,28 @@ class EditorWorkspace:
             prev = self.path.get(self.step - int(self.cfg.steer.path_every))
             if prev is not None:
                 self.recent = {n: W - np.asarray(prev[n], dtype=np.float64) for n, W in self.weights.items()}
+        if self.positions:  # the trainer's per-window norms cover the 18 matrices; the position rows' come from here
+            last = self.path.get(self.step - int(self.cfg.train.log_every))
+            if last is not None and POSITION_MATRIX in last:
+                move = float(np.linalg.norm(self.weights[POSITION_MATRIX] - np.asarray(last[POSITION_MATRIX], dtype=np.float64)))
+                self.diag["last_update_norm"] = {**self.diag["last_update_norm"], POSITION_MATRIX: move}
+            g = tr.recent_position_grad_norm() if hasattr(tr, "recent_position_grad_norm") else None
+            if g is not None:
+                self.diag["recent_grad_norm"] = {**self.diag["recent_grad_norm"], POSITION_MATRIX: g}
+        # Part 3 (steer.gradients): plain arrays only, no handle on the run. G = gradient of the mean training loss at
+        # the current weights over the training-probe batches; Gavg = the trainer's mean training gradient over the
+        # last steer.path_every updates; m, v = AdamW's stored moments; P = the update they give (see _adam_moments).
+        self.grads: dict[str, np.ndarray] | None = None
+        self.gavg: dict[str, np.ndarray] | None = None
+        self.gavg_updates = 0
+        self.adam: dict[str, dict[str, np.ndarray]] | None = None
+        self._gsvd: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        if self.gradients:
+            self.grads = self._probe_gradient()
+            ga = tr.grad_average() if hasattr(tr, "grad_average") else None
+            if ga is not None:
+                self.gavg, self.gavg_updates = ga
+            self.adam = self._adam_moments(tr)
         self.specs = tool_specs(self.ecfg.read_max_elements, self.ecfg.max_matrices, self.ecfg.max_rank)
         self.require_all = getattr(self.cfg.editor, "submissions", "optional") == "all"
         if self.require_all:
@@ -483,10 +551,23 @@ class EditorWorkspace:
                 if sp["name"] == "finish_round":
                     sp["description"] = ("End this round. Refused while submissions are left: the round ends by itself "
                                          "with your last submission.")
+        self.uncapped = self.steer and bool(getattr(self.cfg.steer, "uncapped", False))
         if self.steer:
             self.require_all = False
+            self.specs = [sp for sp in self.specs if sp["name"] not in STEER_OFF_TOOLS]
+            if self.uncapped:  # no cap: no scale_to_cap, and no cap in the tool descriptions
+                for sp in self.specs:
+                    if sp["name"] == "submit_candidate":
+                        sp["input_schema"]["properties"]["edits"]["items"]["properties"].pop("scale_to_cap", None)
+                    elif sp["name"] == "list_matrices":
+                        sp["description"] = sp["description"].replace("per-round edit cap (rho*||W||_F), ", "")
+            for sp in self.specs:
+                if sp["name"] == "list_matrices":
+                    sp["description"] = sp["description"].replace("plus a summary of frozen parameters", STEER_UNEDITABLE_DESC)
             at = next(i for i, sp in enumerate(self.specs) if sp["name"] == "get_movement")
-            self.specs.insert(at + 1, copy.deepcopy(STEER_PATH_SPEC))
+            path_spec = copy.deepcopy(STEER_PATH_SPEC)
+            path_spec["description"] = path_spec["description"].replace("steer.path_every updates", f"{self.cfg.steer.path_every} updates")
+            self.specs.insert(at + 1, path_spec)
             for sp in self.specs:
                 if sp["name"] == "submit_candidate":
                     sp["description"] = STEER_SUBMIT_NOTE
@@ -597,11 +678,85 @@ class EditorWorkspace:
             self._svd[name] = np.linalg.svd(self.weights[name], full_matrices=False)
         return self._svd[name]
 
+    def singular_values(self, name: str) -> np.ndarray:
+        """W's singular values (the overview and list_matrices need no singular vectors)."""
+        if name in self._svd:
+            return self._svd[name][1]
+        if name not in self._sv:
+            W = self.weights[name]
+            self._sv[name] = np.linalg.svd(W, compute_uv=False) if W.size > SV_ONLY_ABOVE else self.svd(name)[1]
+        return self._sv[name]
+
     def recent_svd(self, name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         assert self.recent is not None
         if name not in self._rsvd:
             self._rsvd[name] = np.linalg.svd(self.recent[name], full_matrices=False)
         return self._rsvd[name]
+
+    def grad_svd(self, name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        assert self.grads is not None
+        if name not in self._gsvd:
+            self._gsvd[name] = np.linalg.svd(self.grads[name], full_matrices=False)
+        return self._gsvd[name]
+
+    def _probe_gradient(self) -> dict[str, np.ndarray]:
+        """G for every editable matrix: the gradient of the mean training loss over all training-probe batches, at the
+        current weights, on the private copy (eval mode, so no dropout). Charged like the gradient control's pass."""
+        mats = editable_matrices(self.model)
+        wpe = self.model.wpe.weight
+        leaves = [*mats.values(), wpe]
+        batches = [self._probe_batch(j) for j in range(len(self.probe_idx))]
+        n_pred = sum(int(b.shape[0]) * (int(b.shape[1]) - 1) for b in batches)
+        for p in leaves:
+            p.grad = None
+            p.requires_grad_(True)
+        try:
+            # k: with float16 the loss is scaled up before the backward pass and the gradient scaled back after it
+            # (a power of two, so nothing else changes); if a gradient still overflows, a smaller k is tried
+            k = self._amp_scale
+            for _ in range(4):
+                for p in leaves:
+                    p.grad = None
+                with torch.enable_grad(), DeviceTimer(self.device) as t:
+                    for b in batches:
+                        for mb in b.split(self.cfg.train.eval_batch_size):
+                            s, _ = self.model.loss_sum(mb)
+                            (s / n_pred if k == 1.0 else s / n_pred * k).backward()
+                if k == 1.0 or all(bool(torch.isfinite(p.grad).all()) for p in leaves if p.grad is not None):
+                    break
+                k = max(1.0, k / 16.0)
+            out = {n: (p.grad.detach().cpu().double() / k).numpy() for n, p in mats.items()}
+            if self.positions:
+                out[POSITION_MATRIX] = (wpe.grad[: self.context_len].detach().cpu().double() / k).numpy()
+        finally:
+            for p in leaves:
+                p.grad = None
+                p.requires_grad_(False)
+        tokens = sum(int(b.numel()) for b in batches)
+        self.ledger.add("proposal_backward", count=len(batches), tokens=tokens, passes=3 * tokens, seconds=t.seconds)
+        return out
+
+    def _adam_moments(self, tr: Any) -> dict[str, dict[str, np.ndarray]]:
+        """AdamW's stored moments per editable matrix (copies: m = exp_avg, v = exp_avg_sq) and the update they give,
+        bias-corrected and without weight decay: P = -lr * m_hat / (sqrt(v_hat) + eps), the step AdamW last applied."""
+        o = self.cfg.optim
+        params: dict[str, Any] = dict(editable_matrices(tr.model))
+        if self.positions:
+            params[POSITION_MATRIX] = tr.model.wpe.weight
+        lr = float(self.diag["lr"])
+        out: dict[str, dict[str, np.ndarray]] = {"m": {}, "v": {}, "P": {}}
+        for n, p in params.items():
+            st = tr.optimizer.state.get(p) or {}
+            if "exp_avg" not in st:
+                continue
+            rows = slice(0, self.context_len) if n == POSITION_MATRIX else slice(None)
+            m = st["exp_avg"][rows].detach().cpu().double().numpy()
+            v = st["exp_avg_sq"][rows].detach().cpu().double().numpy()
+            t = float(st["step"])
+            bc1, bc2 = 1.0 - o.beta1**t, 1.0 - o.beta2**t
+            out["m"][n], out["v"][n] = m, v
+            out["P"][n] = -lr / bc1 * m / (np.sqrt(v) / math.sqrt(bc2) + o.eps)
+        return out
 
     def movement_svd(self, name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         assert self.movement is not None
@@ -660,27 +815,43 @@ class EditorWorkspace:
         for i, item in enumerate(edits):
             name = item["matrix"]
             W = self._check_matrix(name)
-            U, S, Vt = self.svd(name)
-            env = {
+            eager: dict[str, Any] = {
                 "W": W,
-                "U": U,
-                "S": S,
-                "Vt": Vt,
                 "d_model": cfgm.d_model,
                 "d_mlp": cfgm.d_mlp,
                 "n_head": cfgm.n_head,
                 "head_dim": cfgm.d_model // cfgm.n_head,
             }
+            lazy: dict[str, Callable[[], Any]] = {}
+
+            def parts(fn: Callable[[str], tuple[np.ndarray, ...]], keys: tuple[str, str, str], n: str = name) -> None:
+                for i, k in enumerate(keys):
+                    lazy[k] = (lambda f=fn, j=i, m=n: f(m)[j])
+
+            parts(self.svd, ("U", "S", "Vt"))
             if self.movement is not None:
-                MU, MS, MVt = self.movement_svd(name)
-                env.update({"M": self.movement[name], "MU": MU, "MS": MS, "MVt": MVt})
+                eager["M"] = self.movement[name]
+                parts(self.movement_svd, ("MU", "MS", "MVt"))
             if self.recent is not None:
-                RU, RS, RVt = self.recent_svd(name)
-                env.update({"R": self.recent[name], "RU": RU, "RS": RS, "RVt": RVt})
+                eager["R"] = self.recent[name]
+                parts(self.recent_svd, ("RU", "RS", "RVt"))
+            if self.grads is not None and name in self.grads:
+                eager["G"] = self.grads[name]
+                parts(self.grad_svd, ("GU", "GS", "GVt"))
+            if self.gavg is not None and name in self.gavg:
+                eager["Gavg"] = self.gavg[name]
+            if self.adam is not None and name in self.adam["m"]:
+                eager.update({k: self.adam[k][name] for k in ("m", "v", "P")})
+            env = _LazyEnv(eager, lazy)
             funcs = {"mat": lambda other: self._check_matrix(str(other)).copy()}
+            limit = MAX_EXPR_CHARS
+            if self.steer:
+                funcs.update({"sin": lambda x: np.sin(np.asarray(x, dtype=np.float64)),
+                              "cos": lambda x: np.cos(np.asarray(x, dtype=np.float64))})
+                limit = STEER_MAX_EXPR_CHARS
             try:
-                B = evaluate_array(item["B"], env, funcs)
-                A = evaluate_array(item["A"], env, funcs)
+                B = evaluate_array(item["B"], env, funcs, limit, self.max_elems)
+                A = evaluate_array(item["A"], env, funcs, limit, self.max_elems)
             except ExprError as e:
                 raise ToolError(f"edits[{i}] ({name}): {e}") from e
             if B.ndim == 1:
@@ -688,6 +859,8 @@ class EditorWorkspace:
             if A.ndim == 1:
                 A = A.reshape(1, -1)
             edit = MatrixEdit(name, B, A)
+            if "scale_to_cap" in item and self.uncapped:
+                raise ToolError(f"edits[{i}]: there is no cap, so scale_to_cap does not exist; give the size in B or A")
             if "scale_to_cap" in item:
                 f = float(item["scale_to_cap"])
                 if not 0.0 < f <= 1.0:
@@ -699,20 +872,20 @@ class EditorWorkspace:
                         raise ToolError(f"edits[{i}]: {e}") from e
             built.append(edit)
         patch = Patch(built, source=self.source)
-        return patch, check_patch(patch, self.weights, self.ecfg)
+        return patch, check_patch(patch, self.weights, self.ecfg, capped=not self.uncapped)
 
     # ------------------------------------------------------------------ tools
     def list_matrices(self) -> dict[str, Any]:
         rows = []
         for n, W in self.weights.items():
-            _, S, _ = self.svd(n)
+            S = self.singular_values(n)
             rows.append(
                 {
                     "name": n,
                     "role": matrix_role(n),
                     "shape": list(W.shape),
                     "frobenius": _sig(np.linalg.norm(W)),
-                    "cap": _sig(self.caps[n]),
+                    **({} if self.uncapped else {"cap": _sig(self.caps[n])}),
                     "top_singular_values": _sig_list(S[:4]),
                     "stable_rank": _sig(float((S**2).sum() / max(S[0] ** 2, 1e-30))),
                     "mean_abs_entry": _sig(float(np.abs(W).mean())),
@@ -726,13 +899,15 @@ class EditorWorkspace:
             frozen[f"L{i}.ln_2.gain_mean"] = _sig(float(blk.ln_2.weight.mean()))
         frozen["ln_f.gain_mean"] = _sig(float(self.model.ln_f.weight.mean()))
         frozen["token_embedding_row_norm_mean"] = _sig(float(self.model.wte.weight.norm(dim=1).mean()))
-        frozen["position_embedding_row_norm_mean"] = _sig(float(self.model.wpe.weight[: self.context_len].norm(dim=1).mean()))
+        if not self.positions:  # with steer.positions they are an editable matrix (pos_emb), listed above
+            frozen["position_embedding_row_norm_mean"] = _sig(float(self.model.wpe.weight[: self.context_len].norm(dim=1).mean()))
         return {
-            "rho": self.ecfg.rho,
+            **({"size_limit": "none"} if self.uncapped else {"rho": self.ecfg.rho}),
             "max_rank": self.ecfg.max_rank,
             "max_matrices_per_patch": self.ecfg.max_matrices,
             "matrices": rows,
-            "frozen_parameter_summary": frozen,
+            **({"uneditable_parameter_summary": frozen, "uneditable_note": STEER_UNEDITABLE_NOTE} if self.steer
+               else {"frozen_parameter_summary": frozen}),
         }
 
     def get_training_diagnostics(self) -> dict[str, Any]:
@@ -743,18 +918,22 @@ class EditorWorkspace:
             curve.append([log[-1]["step"], _sig(log[-1]["loss"])])
         o = self.cfg.optim
         T = self.cfg.train.total_steps
+        # Part 3 (steering): the editor is not told how long the run lasts or how many rounds it gets
+        span = {} if self.steer else {"total_steps_T": T, "updates_remaining_after_this_round": T - self.step}
+        # Part 4: with a decaying schedule the current learning rate would give the run's length away, so it is hidden
+        hide_lr = self.steer and o.schedule != "constant"
         return {
             "step": self.step,
-            "total_steps_T": T,
-            "updates_remaining_after_this_round": T - self.step,
+            **span,
             "round": self.round.round_index + 1,
-            "rounds_total": self.round.rounds_total,
+            **({} if self.steer else {"rounds_total": self.round.rounds_total}),
             "optimizer": {
                 "type": "AdamW",
-                "lr_now": self.diag["lr"],
-                "schedule": o.schedule,
+                **({"peak_lr": o.lr, "schedule": schedule_text(self.cfg)} if hide_lr else
+                   {"lr_now": self.diag["lr"], "schedule": o.schedule}),
                 "betas": [o.beta1, o.beta2],
                 "weight_decay": o.weight_decay,
+                **({"gradient_clipping_max_norm": o.grad_clip} if o.grad_clip > 0 else {}),
                 "moments_reset_after_edit": False,
             },
             "batch": {
@@ -794,7 +973,7 @@ class EditorWorkspace:
                 str(q): _sig(np.quantile(W, q)) for q in (0.0, 0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99, 1.0)
             },
         }
-        kind = matrix.split(".", 1)[1]
+        kind = matrix.split(".", 1)[-1]
         hd = self.cfg.model.d_model // self.cfg.model.n_head
         if kind in ("attn.q", "attn.k", "attn.v"):
             out["per_head_frobenius"] = [_sig(np.linalg.norm(W[h * hd : (h + 1) * hd])) for h in range(self.cfg.model.n_head)]
@@ -964,9 +1143,11 @@ class EditorWorkspace:
         batch = self._probe_batch(j)
         layers = []
         losses = []
+        per_seq = len(self.model.blocks) * self.cfg.model.n_head * int(batch.shape[1]) ** 2 * 4  # attention kept
+        sub = max(1, min(int(self.cfg.train.eval_batch_size), ACT_CACHE_BYTES // max(per_seq, 1)))
         with DeviceTimer(self.device) as t:
             agg: dict[str, Any] = {}
-            for mb in batch.split(self.cfg.train.eval_batch_size):
+            for mb in batch.split(sub):
                 loss, cache = self.model.forward_with_cache(mb)
                 losses.append(float(loss) * mb.shape[0])
                 for i in range(len(self.model.blocks)):
@@ -1100,13 +1281,14 @@ class EditorWorkspace:
     # ------------------------------------------------------------------ brief
     def overview_table(self) -> str:
         moved = self.movement is not None
-        lines = ["matrix        shape    ||W||_F   cap      sigma1   stable_rank  grad_norm(recent)"
+        cap_col = not getattr(self, "uncapped", False)
+        lines = ["matrix        shape    ||W||_F   " + ("cap      " if cap_col else "") + "sigma1   stable_rank  grad_norm(recent)"
                  + ("  moved(||M||/||W||)" if moved else "")]
         for n, W in self.weights.items():
-            _, S, _ = self.svd(n)
+            S = self.singular_values(n)
             g = self.diag["recent_grad_norm"].get(n, float("nan"))
             line = (
-                f"{n:<13} {W.shape[0]}x{W.shape[1]:<5} {np.linalg.norm(W):<9.4g} {self.caps[n]:<8.3g} "
+                f"{n:<13} {W.shape[0]}x{W.shape[1]:<5} {np.linalg.norm(W):<9.4g} " + (f"{self.caps[n]:<8.3g} " if cap_col else "") +
                 f"{S[0]:<8.4g} {float((S**2).sum() / S[0] ** 2):<12.4g} {g:<17.3g}"
             )
             if moved:
@@ -1117,6 +1299,15 @@ class EditorWorkspace:
             since, elapsed = self._movement_since()
             lines.append(f"(moved = change since {since}, {elapsed} updates ago; see get_movement)")
         return "\n".join(lines)
+
+
+def schedule_text(cfg: Any) -> str:
+    """Part 4: the learning-rate schedule in words, without anything that gives the run's length away."""
+    o = cfg.optim
+    end = f"{o.min_lr_ratio:g} times the peak" if getattr(o, "min_lr_ratio", 0.0) else "zero"
+    warm = f"rises linearly over the first {o.warmup_steps} updates, then " if o.warmup_steps else ""
+    return (f"{warm}decays along a cosine curve to {end} at the end of the run. The current value is not shown, "
+            "because it would give away how long the run lasts.")
 
 
 def _truncate(obj: Any, limit: int = 4000) -> Any:

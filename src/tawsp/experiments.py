@@ -26,7 +26,7 @@ import torch
 
 from .editor.live import cond_name, mmss, say
 from .accounting import Ledger
-from .config import CONDITIONS, Config, condition_horizon
+from .config import CONDITIONS, Config, condition_config, condition_horizon
 from .data import Corpus, prepare_corpus
 from .evaluate import evaluate
 from .patches import Patch, apply_patch, check_patch, current_weights, load_patches, save_patches, verify_applied_difference
@@ -39,9 +39,11 @@ from .utils import (
     code_fingerprint,
     configure_determinism,
     env_info,
+    memory_text,
     np_rng,
     read_json,
     read_jsonl,
+    release_memory,
     resolve_device,
     sha256_file,
     write_json,
@@ -60,7 +62,7 @@ def run_dir_for(cfg: Config, condition: str, seed: int, out_root: str | Path | N
 
 def _setup(cfg: Config, corpus: Corpus | None, device: torch.device | str | None) -> tuple[Corpus, torch.device]:
     dev = torch.device(device) if device is not None else resolve_device(cfg.train.device)
-    configure_determinism(cfg.train.deterministic)
+    configure_determinism(cfg.train.deterministic, fast_matmul=getattr(cfg.train, "precision", "fp32") != "fp32")
     return (corpus if corpus is not None else prepare_corpus(cfg.data)), dev
 
 
@@ -84,7 +86,7 @@ def _check_protocol(cfg: Config, protocol: dict[str, Any] | None) -> dict[str, A
     if "steer_sha256" in protocol:  # Part 3's lock: the steering editor's instructions, round notes and path tool
         from .editor.prompts import steer_fingerprint
 
-        if steer_fingerprint() != protocol["steer_sha256"]:
+        if steer_fingerprint(getattr(cfg.steer, "instructions", "part3")) != protocol["steer_sha256"]:
             problems.append("the steering editor's instructions, round notes or path tool differ from the frozen protocol")
     frozen_editor = protocol.get("editor") or {}
     if cfg.editor.backend == "codex" and "codex_image" in frozen_editor:
@@ -126,8 +128,57 @@ def _assert_reusable(summary: dict[str, Any], cfg: Config, protocol: dict[str, A
         )
 
 
+def _as_tensors(tree: Any) -> Any:
+    """numpy arrays as tensors sharing their memory, so torch.save writes them straight to the file. Pickled numpy arrays
+    are copied several times in memory on the way: a GPT-3 Small checkpoint had 2.25 GB of them (the weight path and the
+    movement anchor), 3.3 GB once pickled, and the copies got the run killed on Kaggle's 31 GB (Nov 26)."""
+    if isinstance(tree, dict):
+        return {k: _as_tensors(v) for k, v in tree.items()}
+    if isinstance(tree, np.ndarray):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # a read-only array: it is only read
+            return torch.from_numpy(np.ascontiguousarray(tree))
+    return tree
+
+
+def _as_numpy(tree: Any) -> Any:
+    """The inverse of _as_tensors, for a checkpoint read back (older checkpoints hold numpy already)."""
+    if isinstance(tree, dict):
+        return {k: _as_numpy(v) for k, v in tree.items()}
+    if torch.is_tensor(tree):
+        return tree.numpy()
+    return tree
+
+
+def _path_point_needed(k: int, coming: list[int], sc: Any, log_every: int) -> bool:
+    """Part 4 (steer.path_store_every above 0) keeps only the weight-path points a coming round R reads: the path
+    tool's stretch ends R - path_every, R - 2 path_every, ... back to R - 6 path_every (which also give the R
+    variables), and R - train.log_every (the position embeddings' last move). The first Part 4 runs kept a fixed grid
+    of multiples of path_store_every instead, so every round off that grid (updates 250, 750, 1,250 and 1,750) had no
+    path to show and no R variables; found on Nov 27 during the T4 test."""
+    pe = int(sc.path_every)
+    return any(0 < r - k <= 6 * pe and ((r - k) % pe == 0 or r - k == log_every) for r in coming)
+
+
 def _save_resume(path: Path, **blob: Any) -> None:
+    for key in ("anchor_weights", "weight_path"):  # the large numpy parts
+        if blob.get(key) is not None:
+            blob[key] = _as_tensors(blob[key])
     atomic_torch_save(blob, path)
+    del blob
+    release_memory()
+
+
+OUT_OF_TIME = 75  # exit status of a run stopped by TAWSP_DEADLINE (its checkpoint is written; run it again to go on)
+
+
+def _out_of_time() -> bool:
+    """Part 4 on Kaggle: a session ends at 12 hours and keeps its files only if the script ends by itself. With
+    TAWSP_DEADLINE (seconds since the epoch) in the environment, a run stops at the next update after that moment."""
+    import os
+
+    d = os.environ.get("TAWSP_DEADLINE")
+    return bool(d) and time.time() > float(d)
 
 
 def run_policy(
@@ -153,6 +204,7 @@ def run_policy(
     """
     if condition not in CONDITIONS:
         raise ValueError(f"unknown condition {condition}; choose from {list(CONDITIONS)}")
+    base_cfg, cfg = cfg, condition_config(cfg, condition)  # Part 4's plain-AdamW lengths train for another length
     run_dir = run_dir_for(cfg, condition, seed, out_root)
     if (run_dir / "summary.json").exists() and not force:
         summ = read_json(run_dir / "summary.json")
@@ -160,7 +212,7 @@ def run_policy(
         if verbose:
             print(f"[skip] {run_dir} already complete")
         return summ
-    prot = _check_protocol(cfg, protocol)
+    prot = _check_protocol(base_cfg, protocol)  # the lock holds the study's settings, not a length's
     resume_path = run_dir / "resume.pt"
     resume: dict[str, Any] | None = None
     if force:
@@ -224,6 +276,11 @@ def run_policy(
     steer = bool(CONDITIONS[condition].get("steer"))
     sc = cfg.steer
     watcher = steer and bool(CONDITIONS[condition].get("watcher")) and sc.alarm_margin > 0
+    # Claude only (the rule keeps exactly what it had): the position rows it may edit, and the gradient average
+    claude_steer = steer and proposer is not None and proposer.name != "jump"
+    pos_rows = trainer.corpus.context if claude_steer and getattr(sc, "positions", False) else None
+    if claude_steer and getattr(sc, "gradients", False):
+        trainer.track_gradients(pos_rows, sc.path_every)  # before a resume restores it
     if steer:
         check_steer_config(cfg)
         rounds = list(range(sc.every, T, sc.every))
@@ -240,8 +297,9 @@ def run_policy(
         pending = list(resume["pending"])
         history = list(resume["history"])
         round_records = list(resume["round_records"])
-        anchor_step, anchor_weights = resume.get("anchor_step"), resume.get("anchor_weights")
-        path, watch, watch_log = dict(resume.get("weight_path") or {}), dict(resume.get("watch") or {}), list(resume.get("watch_log") or [])
+        anchor_step, anchor_weights = resume.get("anchor_step"), _as_numpy(resume.get("anchor_weights"))
+        path = dict(_as_numpy(resume.get("weight_path")) or {})
+        watch, watch_log = dict(resume.get("watch") or {}), list(resume.get("watch_log") or [])
         rows = read_jsonl(metrics_path)[: int(resume["n_metrics_rows"])]
         metrics_path.write_text("".join(json.dumps(r) + "\n" for r in rows))
         n_rows = len(rows)
@@ -260,9 +318,31 @@ def run_policy(
         history = []
         round_records = []
         if proposer is not None:
-            anchor_step, anchor_weights = trainer.step, current_weights(trainer.model)
+            anchor_step, anchor_weights = trainer.step, current_weights(trainer.model, pos_rows)
     save_snaps = condition in cfg.train.snapshot_conditions
     while trainer.step < T:
+        if _out_of_time():  # stop cleanly: everything this run needs to go on is in its checkpoint
+            _save_resume(
+                resume_path,
+                state=trainer.snapshot("cpu").__dict__,
+                ledger=ledger.to_dict(),
+                history=history,
+                round_records=round_records,
+                pending=list(pending),
+                n_metrics_rows=n_rows,
+                wall_seconds=time.time() - t_start,
+                config_hash=cfg.hash(),
+                protocol_hash=prot.get("protocol_hash"),
+                anchor_step=anchor_step,
+                anchor_weights=anchor_weights,
+                weight_path=path,
+                watch=watch,
+                watch_log=watch_log,
+            )
+            say(f"{cond_name(condition)} · seed {seed}", f"out of time at update {trainer.step:,} of {T:,}: checkpoint "
+                                                         "written; run it again to go on")
+            raise SystemExit(OUT_OF_TIME)
+        steered_here = False  # a push round ran at this update (its checkpoint was written just before it)
         if steer:  # Part 3: no judge, so nothing here moves the run forward but training itself
             s = trainer.step
             sched = bool(pending) and pending[0] == s
@@ -315,8 +395,20 @@ def run_policy(
                     log_eval("post_round")
                     if watcher and s + sc.alarm_after < T:
                         watch[s + sc.alarm_after] = s
-            if s % cfg.train.log_every == 0 and s not in path:  # taken after any push at s
-                path[s] = {n: w.astype(np.float32) for n, w in current_weights(trainer.model).items()}
+                del rec
+                steered_here = True
+                release_memory()
+                mem = memory_text()
+                if verbose and mem:
+                    say("memory", mem)
+            if int(getattr(sc, "path_store_every", 0) or 0):  # Part 4: only the points a coming round reads
+                coming = [r for r in [*pending, *watch] if r > s]  # scheduled rounds; the watcher's checks (an extra round)
+                for old in [k for k in path if not _path_point_needed(k, coming, sc, cfg.train.log_every)]:
+                    del path[old]
+                if s not in path and _path_point_needed(s, coming, sc, cfg.train.log_every):  # taken after any push at s
+                    path[s] = {n: w.astype(np.float32) for n, w in current_weights(trainer.model, pos_rows).items()}
+            elif s % cfg.train.log_every == 0 and s not in path:  # taken after any push at s
+                path[s] = {n: w.astype(np.float32) for n, w in current_weights(trainer.model, pos_rows).items()}
                 for old in [k for k in path if k < s - 6 * sc.path_every]:
                     del path[old]
         while not steer and pending and pending[0] < trainer.step:  # a lookahead jumped past a round step
@@ -356,8 +448,37 @@ def run_policy(
             history.append(history_entry(rec, reveal=cfg.editor.reveal_kept_edit))
             round_records.append(_compact_round(rec))
             log_eval("post_round")
+            del rec
+            release_memory()
             continue
-        trainer.train_step()
+        re_every = int(getattr(cfg.train, "resume_every", 0) or 0)
+        if re_every and trainer.step % re_every == 0 and 0 < trainer.step < T and trainer.step not in pending \
+                and trainer.step not in watch and not steered_here:  # Part 4: a checkpoint now and then
+            _save_resume(
+                resume_path,
+                state=trainer.snapshot("cpu").__dict__,
+                ledger=ledger.to_dict(),
+                history=history,
+                round_records=round_records,
+                pending=list(pending),
+                n_metrics_rows=n_rows,
+                wall_seconds=time.time() - t_start,
+                config_hash=cfg.hash(),
+                protocol_hash=prot.get("protocol_hash"),
+                anchor_step=anchor_step,
+                anchor_weights=anchor_weights,
+                weight_path=path,
+                watch=watch,
+                watch_log=watch_log,
+            )
+        try:
+            trainer.train_step()
+        except FloatingPointError as e:
+            if steer:  # an unlimited push can break training: record it as a result, then stop the run
+                write_json(run_dir / "diverged.json", {"condition": condition, "seed": seed, "step": trainer.step,
+                                                       "error": str(e), "config_hash": cfg.hash(),
+                                                       "rounds": round_records})
+            raise
         if trainer.step % cfg.train.eval_every == 0 and trainer.step < T:  # step T is logged as "final"
             row = log_eval("train")
             if verbose and trainer.step % (cfg.train.eval_every * 10) == 0:
@@ -379,6 +500,7 @@ def run_policy(
         "condition": condition,
         "seed": seed,
         "config_hash": cfg.hash(),
+        **({"study_config_hash": base_cfg.hash(), "total_steps": T} if cfg is not base_cfg else {}),
         "protocol": prot,
         "horizon": horizon,
         "resumed": bool(resume),
@@ -448,7 +570,8 @@ def watch_check(train_log: list[dict[str, Any]], push_step: int, step: int, marg
 
 
 def _compact_steer_round(rec: dict[str, Any]) -> dict[str, Any]:
-    keys = ("step", "kind", "proposer", "pushed", "accepted_edit", "matrices", "share_of_cap", "max_share_of_cap",
+    keys = ("step", "kind", "proposer", "pushed", "accepted_edit", "matrices", "share_of_cap", "max_share_of_cap", "capped",
+            "relative_change", "max_relative_change", "mean_relative_change",
             "mean_share_of_cap", "rationale", "n_submitted", "rejected_by_harness", "verify_problems", "alarm",
             "train_loss_before", "proposal_cost")
     out = {k: rec.get(k) for k in keys}
@@ -527,11 +650,13 @@ def run_steer_ceiling(
     corpus: Corpus | None = None,
     device: torch.device | str | None = None,
     force: bool = False,
+    report_only: bool = False,
 ) -> dict[str, Any]:
     """Part 3, step 1: how much room is there? Plain AdamW once per seed, then the jump rule (one push every ``every``
     updates at the full cap, always kept) for every (cap, rhythm), on practice seeds only. A run whose training loss
     stops being finite is recorded as diverged (``diverged.json``) and not retried. Resumable: finished runs are
-    reused. Writes ``ceiling_report.json`` / ``.md`` in the study folder."""
+    reused. Writes ``ceiling_report.json`` / ``.md`` in the study folder. ``report_only``: run nothing, only rebuild
+    the report from the runs already finished."""
     import traceback
 
     from .steer_report import ceiling_markdown, ceiling_report
@@ -540,12 +665,13 @@ def run_steer_ceiling(
     if sealed:
         raise ValueError(f"the ceiling check runs on practice seeds only; {sealed} are evaluation seeds")
     base = study_root(cfg, out_root)
-    corpus, dev = _setup(cfg, corpus, device)
+    if not report_only:
+        corpus, dev = _setup(cfg, corpus, device)
     failures: list[str] = []
 
     def one(c: Config, cond: str, seed: int, root: Path) -> None:
         d = run_dir_for(c, cond, seed, root)
-        if (d / "diverged.json").exists() and not force:
+        if report_only or ((d / "diverged.json").exists() and not force):
             return
         try:
             run_policy(c, cond, seed, out_root=root, corpus=corpus, device=dev, force=force)
@@ -1010,7 +1136,7 @@ def freeze_protocol(cfg: Config, path: str | Path, notes: str = "", force: bool 
         "system_template_sha256": sha256_text(SYSTEM_TEMPLATE),
         "language_reference_sha256": sha256_text(LANGUAGE_REFERENCE),
         "tool_specs_sha256": sha256_json(TOOL_SPECS),
-        **({"steer_sha256": steer_fingerprint()} if cfg.steer.every > 0 else {}),
+        **({"steer_sha256": steer_fingerprint(getattr(cfg.steer, "instructions", "part3"))} if cfg.steer.every > 0 else {}),
         "data_fingerprint": corpus.manifest.get("fingerprint"),
         "editor": editor,
         "conditions": {c: CONDITIONS[c]["desc"] for c in CONDITIONS},

@@ -114,6 +114,10 @@ def test_movement_example_options_and_recipe_hash():
     d["editor"].pop("submissions")
     d["editor"].pop("notebook")  # Part 3's field: empty by default, and then left out of the recipe
     d.pop("steer")  # Part 3's steering section: off by default, and then left out of the recipe
+    for section, key in (("data", "shard_repo"), ("data", "train_shards"), ("data", "eval_tokens"),
+                         ("model", "attention"), ("optim", "min_lr_ratio"), ("optim", "fused"),
+                         ("train", "precision"), ("train", "compile")):  # Part 4's settings, left out of the hash at their defaults
+        del d[section][key]
     from tawsp.utils import sha256_json
     from tawsp.config import Config as C
     for dotted in C.NON_RECIPE:

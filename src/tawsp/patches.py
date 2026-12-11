@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from .config import EditConfig
-from .model import GPT, editable_matrices, editable_param_names
+from .model import GPT, POSITION_MATRIX, editable_matrices, editable_param_names
 
 
 @dataclass
@@ -122,11 +122,15 @@ class PatchCheck:
         return "; ".join(self.errors) if self.errors else "ok"
 
 
-def current_weights(model: GPT) -> dict[str, np.ndarray]:
-    return {n: p.detach().cpu().double().numpy() for n, p in editable_matrices(model).items()}
+def current_weights(model: GPT, positions: int | None = None) -> dict[str, np.ndarray]:
+    """The editable matrices; with ``positions``, also the position-embedding rows the student uses (Part 3)."""
+    out = {n: p.detach().cpu().double().numpy() for n, p in editable_matrices(model).items()}
+    if positions:
+        out[POSITION_MATRIX] = model.wpe.weight[: int(positions)].detach().cpu().double().numpy()
+    return out
 
 
-def check_patch(patch: Patch, weights: dict[str, np.ndarray], cfg: EditConfig) -> PatchCheck:
+def check_patch(patch: Patch, weights: dict[str, np.ndarray], cfg: EditConfig, capped: bool = True) -> PatchCheck:
     errors: list[str] = []
     norms: dict[str, dict[str, float]] = {}
     if patch.is_noop:
@@ -174,13 +178,15 @@ def check_patch(patch: Patch, weights: dict[str, np.ndarray], cfg: EditConfig) -
         }
         if fro == 0.0:
             errors.append(f"{e.matrix}: the edit is exactly zero")
-        if fro > cap * (1 + 1e-9) + 1e-15:
+        if capped and fro > cap * (1 + 1e-9) + 1e-15:
             errors.append(
                 f"{e.matrix}: ||dW||_F = {fro:.6g} exceeds the cap rho*||W||_F = {cap:.6g} "
                 f"({fro / cap:.3f}x); scale it down or use scale_to_cap"
             )
         if num_rank > cfg.max_rank:
             errors.append(f"{e.matrix}: numerical rank {num_rank} > {cfg.max_rank}")
+        if not np.all(np.isfinite(W + D)):
+            errors.append(f"{e.matrix}: the new weights would not be finite")
     return PatchCheck(not errors, errors, norms)
 
 
@@ -201,8 +207,9 @@ def rescale_edit(edit: MatrixEdit, W: np.ndarray, rho: float, fraction: float) -
 def apply_patch(model: GPT, patch: Patch) -> None:
     mats = editable_matrices(model)
     for e in patch.edits:
-        p = mats[e.matrix]
-        p.add_(torch.from_numpy(e.delta()).to(device=p.device, dtype=p.dtype))
+        d = e.delta()
+        p = model.wpe.weight[: d.shape[0]] if e.matrix == POSITION_MATRIX else mats[e.matrix]
+        p.add_(torch.from_numpy(d).to(device=p.device, dtype=p.dtype))
 
 
 def verify_applied_difference(
@@ -212,10 +219,12 @@ def verify_applied_difference(
     model: GPT,
     cfg: EditConfig,
     weights_before: dict[str, np.ndarray],
+    capped: bool = True,
 ) -> list[str]:
     """Tensor-difference audit of an applied patch against the full state dict."""
     problems: list[str] = []
     key_of = editable_param_names(model)
+    key_of[POSITION_MATRIX] = next(k for k, v in model.state_dict(keep_vars=True).items() if v is model.wpe.weight)
     targets = {key_of[m]: m for m in patch.matrices}
     if set(before) != set(after):
         problems.append("state-dict keys changed")
@@ -227,11 +236,16 @@ def verify_applied_difference(
             continue
         name = targets[key]
         D = (a.cpu().double() - b.cpu().double()).numpy()
+        if name == POSITION_MATRIX:  # only the rows the student uses may change
+            n = weights_before[name].shape[0]
+            if np.any(D[n:] != 0):
+                problems.append(f"{name}: rows beyond the first {n} changed")
+            D = D[:n]
         w_fro = float(np.linalg.norm(weights_before[name]))
         cap = cfg.rho * w_fro
         fro = float(np.linalg.norm(D))
         # float32 storage adds an O(1e-7 * |W|) rounding floor to every entry
-        if fro > cap * (1 + 1e-4) + 1e-6 * w_fro:
+        if capped and fro > cap * (1 + 1e-4) + 1e-6 * w_fro:
             problems.append(f"{name}: applied ||dW||_F={fro:.6g} exceeds cap {cap:.6g}")
         s = np.linalg.svd(D, compute_uv=False)
         if len(s) > cfg.max_rank and s[cfg.max_rank] > 1e-5 * max(w_fro, 1e-12):

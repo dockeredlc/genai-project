@@ -72,15 +72,16 @@ def sync(device: torch.device | str) -> None:
         torch.mps.synchronize()
 
 
-def configure_determinism(enabled: bool = True) -> None:
+def configure_determinism(enabled: bool = True, fast_matmul: bool = False) -> None:
     """Best-effort bitwise determinism (exact on CPU; CUDA with deterministic kernels).
 
     MPS has no deterministic-algorithms switch; ``tawsp selftest`` measures the
-    residual nondeterminism on the actual device so it can be reported.
+    residual nondeterminism on the actual device so it can be reported. ``fast_matmul``
+    (Part 4, bfloat16 training on a GPU) lets the remaining float32 products use TF32.
     """
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    torch.set_float32_matmul_precision("highest")
+    torch.backends.cuda.matmul.allow_tf32 = fast_matmul
+    torch.backends.cudnn.allow_tf32 = fast_matmul
+    torch.set_float32_matmul_precision("high" if fast_matmul else "highest")
     if enabled:
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
         torch.backends.cudnn.deterministic = True
@@ -192,6 +193,44 @@ def atomic_torch_save(obj: Any, path: str | Path) -> None:
     tmp = path.with_name(f".{path.name}.tmp")
     torch.save(obj, tmp)
     os.replace(tmp, path)
+
+
+def release_memory() -> None:
+    """Give memory freed by a round or a checkpoint back to the machine. On Linux, glibc keeps freed blocks for the
+    process to reuse unless asked (malloc_trim), so a run that once needed a lot stays big. On Kaggle's 31 GB, a Claude
+    round followed by a checkpoint was enough to get GPT-3 Small killed (Nov 26). Changes no number in a run."""
+    import gc
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
+
+
+def memory_text() -> str | None:
+    """This process's memory in one line: '9.8 GB now, 21.3 GB at most so far (the machine has 31 GB)'. Linux only
+    (None elsewhere)."""
+    import re
+
+    try:
+        status, meminfo = Path("/proc/self/status").read_text(), Path("/proc/meminfo").read_text()
+    except OSError:
+        return None
+
+    def gb(text: str, key: str) -> float | None:
+        m = re.search(rf"^{key}:\s+(\d+) kB", text, re.M)
+        return int(m.group(1)) / 2**20 if m else None
+
+    now, peak, total = gb(status, "VmRSS"), gb(status, "VmHWM"), gb(meminfo, "MemTotal")
+    if now is None or peak is None or total is None:
+        return None
+    return f"{now:.1f} GB now, {peak:.1f} GB at most so far (the machine has {total:.0f} GB)"
 
 
 # --------------------------------------------------------------------------- provenance

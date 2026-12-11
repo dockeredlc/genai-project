@@ -125,11 +125,13 @@ def test_watch_check_compares_with_the_loss_right_before_the_push() -> None:
     assert watch_check(log, 100, 250, 0.08) == {**watch_check(log, 100, 250, 0.08), "rise": None, "alarm": False}
 
 
-def test_resume_after_a_failed_push_round_is_bit_exact(cfg, corpus, root, monkeypatch) -> None:
+@pytest.mark.parametrize("extras", [False, True])
+def test_resume_after_a_failed_push_round_is_bit_exact(cfg, corpus, root, monkeypatch, extras) -> None:
     import tawsp.editor.scripted as sc
     import tawsp.experiments as ex
 
     c = steer_cfg(cfg, margin=0.05)
+    c.steer.gradients = c.steer.positions = extras  # the gradient average is part of the saved state
     real_check = ex.watch_check
     monkeypatch.setattr(ex, "watch_check", lambda log, p, s, m: {**real_check(log, p, s, m), "alarm": s == 30})
     ref = run_policy(c, "claude_steer", 4, out_root=root / "ref", corpus=corpus, device="cpu", verbose=False)
@@ -170,18 +172,23 @@ def test_steering_needs_a_rhythm_on_the_log_grid(cfg, corpus, root) -> None:
 
 # ----------------------------------------------------------------------------- what Claude sees and can do
 
-def _workspace(cfg, corpus, steps: int = 30, path_every: int = 10, history=None, alarm=None):
+def _workspace(cfg, corpus, steps: int = 30, path_every: int = 10, history=None, alarm=None, uncapped: bool = False,
+               extras: bool = False):
     from tawsp.editor.workspace import EditorWorkspace
     from tawsp.proposers import RoundContext
     from tawsp.trainer import Trainer
 
     c = steer_cfg(cfg, margin=0.05)
-    c.steer.path_every = path_every
+    c.steer.path_every, c.steer.uncapped = path_every, uncapped
+    c.steer.gradients = c.steer.positions = extras
     tr = Trainer(c, corpus, 0, "cpu")
+    pos = corpus.context if extras else None
+    if extras:
+        tr.track_gradients(pos, path_every)
     path = {}
     for _ in range(steps):
         if tr.step % 10 == 0:
-            path[tr.step] = {n: w.astype(np.float32) for n, w in current_weights(tr.model).items()}
+            path[tr.step] = {n: w.astype(np.float32) for n, w in current_weights(tr.model, pos).items()}
         tr.train_step()
     ctx = RoundContext(tr, c, tr.step, 1, 2, 0, history or [], None, "claude_steer", anchor_step=20,
                        anchor_weights=path[20], steer=True, path=path, alarm=alarm, watcher=True)
@@ -228,23 +235,228 @@ def test_steering_instructions_and_round_notes(cfg, corpus) -> None:
     alarm = {"push_step": 20, "step": 30, "after": 10, "before": 3.1, "measured": 3.3, "rise": 0.2, "margin": 0.05, "alarm": True, "kind": "alarm"}
     history = [{"step": 20, "kind": "scheduled", "pushed": True, "matrices": ["L0.attn.q"], "max_share_of_cap": 0.5, "rationale": "speed up q"}]
     ws, _, _ = _workspace(cfg, corpus, history=history, alarm=alarm)
-    sp = render_system_prompt(ws)
-    assert "Every 20 updates, training pauses and you may make one push" in sp
-    assert "in as few updates as possible" in sp and "There is no judge" in sp and "no undo" in sp
-    assert "A watcher also checks the training loss 10 updates after each push" in sp and "more than 0.05" in sp
-    assert "get_path" in sp and "R is the movement" in sp
-    assert "the harness compares every admissible candidate" not in sp and sp != SYSTEM_TEMPLATE
+    with pytest.raises(ValueError, match="no size cap"):
+        render_system_prompt(ws)  # the instructions say there is no cap
+    ws.uncapped = True
+    with pytest.raises(ValueError, match="describe G, Gavg"):
+        render_system_prompt(ws)  # they describe the gradient variables and the editable position embeddings
+    ws.gradients = ws.positions = True
+    with pytest.raises(ValueError, match="written for other settings"):
+        render_system_prompt(ws)  # and they are written for the Part 3 settings, not this tiny run's
+    assert sp_check_tools(ws)
     brief = render_round_brief(ws)
     assert brief.startswith("This is an extra round, called by the watcher.")
     assert "update 20: pushed 1 matrix, the largest change 50% of its cap - your rationale: speed up q" in brief
     assert "20*:" in brief  # the curve marks the value right before the push
-    assert "a new pass over it begins about every" in brief
+    assert "a new pass over it begins about every" in brief and "training batches for activation_stats" in brief
+    assert "of T" not in brief and "updates left" not in brief and "next at" not in brief  # the run's length is hidden
+    assert brief.startswith("This is an extra round") and "Round 2, at update 30. Scheduled rounds come every 20 updates." in brief
     assert "held-out" not in brief.split("Your rounds")[0].replace("held-out next-token", "")
-    ws.watcher = False
-    assert "A watcher" not in render_system_prompt(ws)
+    ws.watcher = False  # the instructions describe the watcher, so the editor never runs without it
+    with pytest.raises(ValueError, match="describe the watcher"):
+        render_system_prompt(ws)
 
 
-# ----------------------------------------------------------------------------- the measuring rule
+def sp_check_tools(ws) -> bool:
+    names = [t["name"] for t in ws.specs]
+    res, err = ws.call("probe_patch", {"edits": [], "num_batches": 1})
+    return "probe_patch" not in names and "get_path" in names and err and "unknown tool" in res["error"]
+
+
+def test_part3_instructions_are_the_teams_text_word_for_word(corpus) -> None:
+    from tawsp.config import Config
+    from tawsp.editor.prompts import STEER_TEMPLATE, render_system_prompt
+
+    cfg = Config.load(str(ROOT / "configs" / "wt2_part3.json"), [])
+    assert cfg.steer.uncapped and cfg.steer.every == 250
+
+    class WS:  # just what the renderer reads
+        pass
+
+    ws = WS()
+    ws.cfg, ws.context_len, ws.sequences_per_update, ws.steer, ws.watcher, ws.uncapped = cfg, 256, 32, True, True, True
+    ws.gradients = ws.positions = True
+    ws.train_blocks = np.zeros((9343, 1))
+    text = render_system_prompt(ws)
+    assert text == STEER_TEMPLATE == (ROOT / "src" / "tawsp" / "editor" / "steer_instructions.txt").read_text()
+    assert "There is no Frobenius-norm cap." in text and "You have to finish as fast as possible." in text
+    assert "There are 19 editable matrices in total." in text and "    pos_emb       : 256 x 64" in text
+    assert "Gavg = mean of the training-batch gradients over the latest 100 updates" in text
+    assert "    sin(x)\n    cos(x)\n    pi()" in text and "Each expression may be at most 16,000 characters long." in text
+    assert not any(x in text for x in ("2000", "1750", "1752", "T = ", "18 editable"))  # the run's length is not told
+    ws.positions = False
+    with pytest.raises(ValueError, match="describe G, Gavg"):
+        render_system_prompt(ws)
+    ws.positions = True
+    ws.cfg = Config.load(str(ROOT / "configs" / "wt2_part3.json"), ["steer.every=100"])
+    with pytest.raises(ValueError, match="written for other settings"):
+        render_system_prompt(ws)
+
+
+def test_claude_has_no_cap_but_the_rule_keeps_it(cfg, corpus) -> None:
+    from tawsp.proposers import JumpProposer
+    from tawsp.selection import steer_round
+    from tawsp.trainer import Trainer
+
+    ws2, _, _ = _workspace(cfg, corpus, uncapped=True)
+    assert "scale_to_cap" not in str([t for t in ws2.specs if t["name"] == "submit_candidate"])
+    res, err = ws2.call("submit_candidate", {"edits": [{"matrix": "L0.attn.q", "B": "10 * S[0] * U[:, 0:1]", "A": "Vt[0:1, :]"}],
+                                             "rationale": "replace the query matrix"})
+    assert not err and res["norms"]["L0.attn.q"]["relative_to_W"] > 1.0  # far beyond the old 5% cap
+    c = steer_cfg(cfg)
+    c.steer.uncapped = True
+    tr = Trainer(c, corpus, 0, "cpu")
+    anchor = current_weights(tr.model)
+    tr.run_steps(20)
+    rec = steer_round(tr, JumpProposer(), c, 0, 2, [], anchor_step=0, anchor_weights=anchor)
+    assert rec["capped"] and rec["max_relative_change"] == pytest.approx(c.edit.rho, rel=1e-5)  # the rule keeps its cap
+
+# ----------------------------------------------------------------------------- gradients, AdamW's state, position rows
+
+
+def test_the_gradient_average_only_reads_and_survives_a_resume(cfg, corpus) -> None:
+    from tawsp.model import POSITION_MATRIX
+    from tawsp.trainer import Trainer
+
+    c, n = steer_cfg(cfg), corpus.context
+    plain, tracked = Trainer(c, corpus, 0, "cpu"), Trainer(c, corpus, 0, "cpu")
+    tracked.track_gradients(n, 20)
+    seen: list[dict[str, torch.Tensor]] = []
+
+    def grab(t) -> None:  # the gradients AdamW just used
+        g = {k: p.grad.detach().double().clone() for k, p in t.editable.items()}
+        seen.append({**g, POSITION_MATRIX: t.model.wpe.weight.grad[:n].detach().double().clone()})
+
+    plain.run_steps(30)
+    tracked.run_steps(30, on_step=grab)
+    assert all(torch.equal(a, b) for a, b in zip(plain.model.state_dict().values(), tracked.model.state_dict().values()))
+    avg, k = tracked.grad_average()
+    assert k == 20 and set(avg) == set(seen[0])
+    for name, g in avg.items():  # the mean over the last 20 updates
+        np.testing.assert_allclose(g, (sum(x[name] for x in seen[10:]) / 20).numpy(), rtol=1e-5, atol=1e-9)
+    again = Trainer(c, corpus, 0, "cpu")
+    again.track_gradients(n, 20)
+    again.restore(tracked.snapshot())
+    back, _ = again.grad_average()
+    assert all(np.array_equal(back[x], avg[x]) for x in avg)
+    assert plain.grad_average() is None and "grad_track" not in plain.snapshot().diag  # off: nothing changes
+
+
+def test_claude_gets_gradients_adams_state_and_the_position_rows(cfg, corpus) -> None:
+    import copy
+
+    from tawsp.editor.prompts import render_round_brief
+    from tawsp.editor.workspace import EditorWorkspace
+    from tawsp.model import POSITION_MATRIX, editable_matrices
+    from tawsp.patches import apply_patch, verify_applied_difference
+    from tawsp.proposers import RoundContext
+    from tawsp.trainer import Trainer, states_equal
+
+    c, n = steer_cfg(cfg, margin=0.05), corpus.context
+    c.steer.uncapped = c.steer.gradients = c.steer.positions = True
+    c.edit.max_rank, c.edit.max_matrices = c.model.d_model, 3
+    c.optim.schedule, c.optim.warmup_steps = "constant", 0
+    tr = Trainer(c, corpus, 0, "cpu")
+    tr.track_gradients(n, c.steer.path_every)
+    path = {}
+    for _ in range(30):
+        if tr.step % 10 == 0:
+            path[tr.step] = {k: w.astype(np.float32) for k, w in current_weights(tr.model, n).items()}
+        before = current_weights(tr.model, n)
+        tr.train_step()
+    s0 = tr.snapshot()
+    ctx = RoundContext(tr, c, tr.step, 1, 2, 0, [], None, "claude_steer", anchor_step=20, anchor_weights=path[20],
+                       steer=True, path=path, alarm=None, watcher=True)
+    ws = EditorWorkspace(ctx, source="llm")
+    assert states_equal(s0, tr.snapshot())  # reading the gradients and AdamW's state changes nothing
+    assert ws.weights[POSITION_MATRIX].shape == (n, c.model.d_model) and ws.gavg_updates == 10
+    # G: the gradient of the mean training loss over the probe batches, at the current weights (no dropout)
+    m = copy.deepcopy(tr.model).eval()
+    batches = [ws._probe_batch(j) for j in range(len(ws.probe_idx))]
+    total = sum(b.shape[0] * (b.shape[1] - 1) for b in batches)
+    (sum(m.loss_sum(b)[0] for b in batches) / total).backward()
+    for name, p in [*editable_matrices(m).items(), (POSITION_MATRIX, m.wpe.weight)]:
+        want = (p.grad[:n] if name == POSITION_MATRIX else p.grad).double().numpy()
+        np.testing.assert_allclose(ws.grads[name], want, rtol=1e-4, atol=1e-8)
+    # P: the step AdamW's latest update applied, without weight decay
+    for name, p in [("L0.attn.q", editable_matrices(tr.model)["L0.attn.q"]), (POSITION_MATRIX, tr.model.wpe.weight)]:
+        wd = next(g["weight_decay"] for g in tr.optimizer.param_groups if any(q is p for q in g["params"]))
+        moved = ws.weights[name] - before[name] * (1 - c.optim.lr * wd)
+        assert np.linalg.norm(ws.adam["P"][name] - moved) <= 1e-3 * np.linalg.norm(moved)
+    # every new variable works in a push, and the position rows the student uses can be edited
+    res, err = ws.call("submit_candidate", {"edits": [
+        {"matrix": POSITION_MATRIX, "B": "-0.01 * norm(W) * G / norm(G)", "A": "eye(d_model)"},
+        {"matrix": "L0.attn.q", "B": "100 * P + 0 * (Gavg + m + v + GU @ diag(GS) @ GVt)", "A": "eye(d_model)"}],
+        "rationale": "use the new variables"})
+    assert not err and ws.done, res
+    push = ws.candidates[0]
+    sd0 = {k: v.detach().clone() for k, v in tr.model.state_dict().items()}
+    w0 = current_weights(tr.model, n)
+    apply_patch(tr.model, push)
+    sd1 = {k: v.detach().clone() for k, v in tr.model.state_dict().items()}
+    assert verify_applied_difference(sd0, sd1, push, tr.model, c.edit, w0, capped=False) == []
+    assert torch.equal(sd1["wpe.weight"][n:], sd0["wpe.weight"][n:]) and not torch.equal(sd1["wpe.weight"][:n], sd0["wpe.weight"][:n])
+    # the editor is not told how long the run lasts or how many rounds it gets
+    brief = render_round_brief(ws)
+    assert "of T" not in brief and "updates left" not in brief and "next at" not in brief and POSITION_MATRIX in brief
+    assert not {"total_steps_T", "updates_remaining_after_this_round", "rounds_total"} & set(ws.get_training_diagnostics())
+    lm = ws.list_matrices()
+    assert lm["matrices"][-1]["name"] == POSITION_MATRIX and "position_embedding_row_norm_mean" not in lm["uneditable_parameter_summary"]
+    # nothing Claude sees calls the uneditable parameters frozen: training still updates them
+    assert "frozen" not in json.dumps(ws.specs).lower() and "not frozen" in lm["uneditable_note"]
+    assert "frozen" not in json.dumps(lm).lower().replace("not frozen", "")
+
+
+def test_part3_formulas_have_sin_cos_pi_and_a_longer_limit(cfg, corpus) -> None:
+    from tawsp.expr import ExprError, evaluate_array
+
+    ws, _, _ = _workspace(cfg, corpus)
+    pad = " + 0.000000000000000000000000000000000000000 * arange(d_model)" * 100  # ~6,300 characters in all
+    res, err = ws.call("submit_candidate", {"edits": [{"matrix": "L0.attn.q", "B": "0.001 * cos(2 * pi() * arange(d_model) / 7)" + pad,
+                                                       "A": "sin(pi() / 2 * ones(d_model))"}], "rationale": "a wave"})
+    assert not err, res
+    D = ws.candidates[0].edits[0].delta()
+    np.testing.assert_allclose(D[:, 0], 0.001 * np.cos(2 * np.pi * np.arange(D.shape[0]) / 7), atol=1e-12)
+    with pytest.raises(ExprError, match="unknown"):
+        evaluate_array("sin(1.0)", {})  # Part 1's language is unchanged
+    with pytest.raises(ExprError, match="longer than 4000"):
+        evaluate_array("1" + " + 1" * 1500, {})
+
+
+def test_part3_asks_claude_code_for_thinking_summaries(cfg) -> None:
+    from tawsp.editor.claude_code import ClaudeCodeEditor
+
+    ed = ClaudeCodeEditor(cfg)
+    on = ed._command("claude", "sys", "brief", Path("m.json"), ["get_path"], summaries=True)
+    assert on[on.index("--thinking-display") + 1] == "summarized"
+    assert "--thinking-display" not in ed._command("claude", "sys", "brief", Path("m.json"), ["get_path"])
+
+
+def test_thinking_counts_as_activity_and_is_throttled(tmp_path) -> None:
+    from tawsp.editor.live import LiveLog
+
+    log = LiveLog(tmp_path / "live.jsonl", echo=False)
+    tick = lambda n: log.editor_event({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": n}, "claude_code")  # noqa: E731
+    tick(100)
+    tick(200)  # within 20 s of the last one: not written
+    log._think_at -= 60  # as if a minute passed
+    tick(5000)
+    recs = [json.loads(x) for x in (tmp_path / "live.jsonl").read_text().splitlines()]
+    assert [(r["kind"], r["tokens"]) for r in recs] == [("thinking", 100), ("thinking", 5000)]
+    log.editor_event({"type": "assistant", "message": {"content": []}}, "claude_code")
+    assert log._think_tokens is None  # a message or tool call ends the stretch
+
+
+def test_the_new_switches_leave_the_rule_alone(cfg, corpus, root) -> None:
+    c = steer_cfg(cfg)
+    on = c.copy()
+    on.steer.gradients = on.steer.positions = True
+    run_policy(c, "rule_steer", 3, out_root=root / "off", corpus=corpus, device="cpu", verbose=False)
+    run_policy(on, "rule_steer", 3, out_root=root / "on", corpus=corpus, device="cpu", verbose=False)
+    a = torch.load(root / "off" / "tiny" / "rule_steer" / "seed_3" / "final_model.pt")
+    b = torch.load(root / "on" / "tiny" / "rule_steer" / "seed_3" / "final_model.pt")
+    assert all(torch.equal(a[k], b[k]) for k in a)
+
 
 def test_reach_is_the_last_crossing_and_is_interpolated() -> None:
     steps = [0, 50, 100, 150, 200]
@@ -328,3 +540,71 @@ def test_the_lock_holds_the_steering_instructions(cfg, corpus, root, tmp_path, m
         run_policy(c, "rule_steer", 3, out_root=root, corpus=corpus, device="cpu", protocol=prot, verbose=False)
     plain = cfg.copy()
     assert "steer_sha256" not in freeze_protocol(plain, tmp_path / "p1.json")
+
+
+def test_the_second_reading_uses_the_value_just_before_a_push() -> None:
+    from tawsp.steer_report import curve
+
+    rows = [{"step": 0, "phase": "init", "audit_nll": 9.0}, {"step": 50, "phase": "train", "audit_nll": 6.0},
+            {"step": 50, "phase": "post_round", "audit_nll": 6.5}, {"step": 100, "phase": "final", "audit_nll": 5.0}]
+    assert curve(rows, "audit_nll") == ([0, 50, 100], [9.0, 6.5, 5.0])  # the rule: the value after the push
+    assert curve(rows, "audit_nll", before_push=True) == ([0, 50, 100], [9.0, 6.0, 5.0])
+    plain = _rows([10, 8, 7, 6, 5.5, 5.2, 5.0])
+    spiky = _rows([10, 8, 6.5, 5.6, 5.1, 4.9, 4.8])
+    for r in spiky[2::2]:  # a push at every other evaluation; right after it the loss is briefly much higher
+        r.update(phase="train")
+    spiky += [{"step": r["step"], "phase": "post_round", "audit_nll": r["audit_nll"] + 1.0, "sel_nll": r["sel_nll"] + 1.0}
+              for r in spiky[2:5:2]]
+    assert lead(spiky, plain, before_push=True)["updates_sooner"] == lead(_rows([10, 8, 6.5, 5.6, 5.1, 4.9, 4.8]), plain)["updates_sooner"]
+    assert lead(spiky, plain)["updates_sooner"] < lead(spiky, plain, before_push=True)["updates_sooner"]
+
+
+def test_the_app_shows_a_part3_round_its_run_and_what_the_editor_was_given(cfg, corpus, root, monkeypatch) -> None:
+    import tawsp.experiments as ex
+    from tawsp.ui.server import State
+
+    c = steer_cfg(cfg, margin=0.05)
+    real = ex.watch_check
+    monkeypatch.setattr(ex, "watch_check", lambda log, p, s, m: {**real(log, p, s, m), "alarm": s == 30})
+    for cond in ("adamw", "claude_steer"):
+        run_policy(c, cond, 5, out_root=root, corpus=corpus, device="cpu", verbose=False)
+    # the archive of a Claude Code round keeps what it was sent; the scripted stand-in does not, so add one by hand
+    from tawsp.editor.prompts import render_system_prompt
+
+    from tawsp.editor.prompts import STEER_TEMPLATE
+
+    first_two = "\n\n".join(STEER_TEMPLATE.split("\n\n")[:2])
+    rd = root / "tiny" / "claude_steer" / "seed_5" / "rounds" / "step_20"
+    (rd / "editor_transcript.json").write_text(json.dumps({"meta": {"backend": "claude_code"}, "system": first_two,
+                                                           "brief": "Round 1 at update 20 of T = 60.", "tools": [{"name": "get_path", "description": "The weight path."}]}))
+    st = State(root, ROOT / "configs" / "wt2_part3.json", ROOT / "protocol" / "frozen_protocol.json")
+    R = st.round("tiny/claude_steer/seed_5/rounds/step_20")
+    assert R["steer"] and R["round"]["pushed"]
+    run = R["run"]
+    assert [(r["step"], r["kind"], r["pushed"]) for r in run["rounds"]] == [(20, "scheduled", True), (30, "alarm", False), (40, "scheduled", True)]
+    assert run["T"] == 60 and run["every"] == 20 and run["done"] and run["curve"] and len(run["lead"]) == len(run["curve"]) + 1
+    P = R["prompt"]
+    assert [p["text"][:9] for p in P["paragraphs"]] == ["# WEIGHT-", "## 1. MIS"] and not any(p["part3"] for p in P["paragraphs"])
+    assert P["off_tools"] == ["probe_patch"] and P["tools"][0]["name"] == "get_path"
+    listed = {r["id"]: r for r in st.round_dirs()}
+    assert listed["tiny/claude_steer/seed_5/rounds/step_30"]["extra"] and not listed["tiny/claude_steer/seed_5/rounds/step_20"]["extra"]
+    assert listed["tiny/claude_steer/seed_5/rounds/step_20"]["kept"] is True and listed["tiny/claude_steer/seed_5/rounds/step_30"]["kept"] is False
+
+
+def test_step12_shows_the_last_decision_and_the_lead_while_claude_runs(cfg, corpus, tmp_path) -> None:
+    from tawsp.ui.plan import Plan
+
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "wt2_main.json").write_text('{"study": {"name": "wt2_main", "eval_seeds": [1, 2]}}')
+    runs = tmp_path / "runs"
+    c = steer_cfg(cfg, margin=0.05)
+    c.study.name = "wt2_part3_practice"
+    for cond in ("adamw", "claude_steer"):
+        run_policy(c, cond, 201, out_root=runs, corpus=corpus, device="cpu", verbose=False)
+    run_dir = runs / "wt2_part3_practice" / "claude_steer" / "seed_201"
+    plan = Plan(tmp_path, runs, tmp_path / "configs" / "wt2_main.json", Path("protocol/frozen_protocol.json"), docker_checks=False)
+    facts, rid = plan._steer_facts(run_dir)
+    labels = [f["label"] for f in facts]
+    assert labels[0] == "Now" and labels[1] == "Last decision" and labels[2] in ("Ahead of plain training", "Behind plain training")
+    assert facts[1]["text"].startswith("update 40: pushed") and "Claude never sees this" in facts[2]["text"]
+    assert rid == "wt2_part3_practice/claude_steer/seed_201/rounds/step_40"

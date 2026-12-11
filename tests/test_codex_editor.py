@@ -214,6 +214,10 @@ def test_new_editor_fields_keep_existing_recipe_hashes():
               "codex_bridge_bind", "codex_bridge_host", "movement_example", "submissions", "notebook"):
         del d["editor"][k]
     del d["steer"]  # Part 3's section, left out of the hash while steering is off
+    for section, key in (("data", "shard_repo"), ("data", "train_shards"), ("data", "eval_tokens"),
+                         ("model", "attention"), ("optim", "min_lr_ratio"), ("optim", "fused"),
+                         ("train", "precision"), ("train", "compile")):  # Part 4's settings, left out of the hash at their defaults
+        del d[section][key]
     for dotted in Config.NON_RECIPE:
         section, _, key = dotted.partition(".")
         d[section].pop(key, None)

@@ -13,6 +13,7 @@ Its only window onto the student is the budgeted tool interface.
 from __future__ import annotations
 
 import ast
+import contextvars
 import math
 from typing import Any, Callable
 
@@ -29,14 +30,20 @@ class ExprError(ValueError):
     pass
 
 
+# The element limit in force for the expression being evaluated (evaluate(max_elems=...)): MAX_ELEMS unless a caller
+# with larger matrices asks for more (Part 4: GPT-3 Small's MLP matrices alone have 2.36M entries).
+_ELEMS_LIMIT: contextvars.ContextVar[int] = contextvars.ContextVar("tawsp_expr_max_elems", default=MAX_ELEMS)
+
+
 def _size_ok(shape: tuple[int, ...]) -> None:
     if len(shape) > MAX_NDIM:
         raise ExprError(f"arrays may have at most {MAX_NDIM} dimensions (got shape {tuple(shape)})")
     n = 1
     for s in shape:
         n *= int(s)
-    if n > MAX_ELEMS:
-        raise ExprError(f"result would have {n} elements (limit {MAX_ELEMS})")
+    limit = _ELEMS_LIMIT.get()
+    if n > limit:
+        raise ExprError(f"result would have {n} elements (limit {limit})")
 
 
 def _as_int(x: Any, what: str = "index") -> int:
@@ -375,11 +382,18 @@ class _Evaluator:
         return _as_int(v)
 
 
-def evaluate(expr: str, env: dict[str, Any], funcs: dict[str, Callable[..., Any]] | None = None) -> Any:
+def evaluate(expr: str, env: dict[str, Any], funcs: dict[str, Callable[..., Any]] | None = None,
+             max_chars: int = MAX_EXPR_CHARS, max_elems: int | None = None) -> Any:
+    if max_elems is not None and max_elems != _ELEMS_LIMIT.get():
+        token = _ELEMS_LIMIT.set(int(max_elems))
+        try:
+            return evaluate(expr, env, funcs, max_chars)
+        finally:
+            _ELEMS_LIMIT.reset(token)
     if not isinstance(expr, str):
         raise ExprError("expression must be a string")
-    if len(expr) > MAX_EXPR_CHARS:
-        raise ExprError(f"expression longer than {MAX_EXPR_CHARS} characters")
+    if len(expr) > max_chars:
+        raise ExprError(f"expression longer than {max_chars} characters")
     try:
         tree = ast.parse(expr.strip(), mode="eval")
     except SyntaxError as e:
@@ -392,8 +406,9 @@ def evaluate(expr: str, env: dict[str, Any], funcs: dict[str, Callable[..., Any]
     return _Evaluator(env, all_funcs).visit(tree)
 
 
-def evaluate_array(expr: str, env: dict[str, Any], funcs: dict[str, Callable[..., Any]] | None = None) -> np.ndarray:
-    out = np.asarray(evaluate(expr, env, funcs), dtype=np.float64)
+def evaluate_array(expr: str, env: dict[str, Any], funcs: dict[str, Callable[..., Any]] | None = None,
+                   max_chars: int = MAX_EXPR_CHARS, max_elems: int | None = None) -> np.ndarray:
+    out = np.asarray(evaluate(expr, env, funcs, max_chars, max_elems), dtype=np.float64)
     if not np.all(np.isfinite(out)):
         raise ExprError("expression produced non-finite values")
     return out

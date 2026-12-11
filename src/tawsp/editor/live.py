@@ -28,6 +28,7 @@ COND_NAMES = {"adamw": "Plain AdamW", "adamw_matched_tawsp_seconds": "AdamW, equ
 def cond_name(c: str) -> str:
     return COND_NAMES.get(c, c)
 HEARTBEAT_S = 60.0
+THINKING_EVERY_S = 20.0  # at most one "thinking" progress event this often (Claude Code reports a count every second)
 
 
 def say(tag: str, msg: str) -> None:
@@ -56,7 +57,7 @@ def _budget_text(b: dict[str, Any] | None, steer: bool = False) -> str:
     if not b:
         return ""
     return (f"left: {plural(b.get('inspection_calls_left'), 'look')}, "
-            f"{plural(b.get('probe_batches_left'), 'test batch', 'test batches')}, "
+            f"{plural(b.get('probe_batches_left'), 'activation batch' if steer else 'test batch', 'activation batches' if steer else 'test batches')}, "
             f"{plural(b.get('submissions_left'), 'attempt' if steer else 'suggestion')}")
 
 
@@ -67,7 +68,7 @@ def readable(kind: str, data: dict[str, Any], who: str = "editor") -> str | None
         model = f" {data.get('model')} ({data.get('effort')})" if data.get("model") else ""
         return (f"{'extra round (watcher)' if data.get('alarm') else 'push round'} at update {data.get('step')} of "
                 f"{data.get('total_steps')}, seed {data.get('seed')} · editor: {who}{model} · one push or a pass · budget: "
-                f"{b.get('inspection_calls_left')} looks, {b.get('probe_batches_left')} test batches, "
+                f"{b.get('inspection_calls_left')} looks, {b.get('probe_batches_left')} activation batches, "
                 f"{b.get('submissions_left')} attempts")
     if kind == "round_start":
         b = data.get("budgets") or {}
@@ -120,6 +121,8 @@ class LiveLog:
         self.who = "editor"
         self._last = time.time()
         self._stop: threading.Event | None = None
+        self._think_at = 0.0  # when the last "thinking" progress event was written
+        self._think_tokens: int | None = None  # Claude Code's running count for the current stretch of thinking
 
     def _print(self, msg: str) -> None:
         self._last = time.time()
@@ -129,8 +132,9 @@ class LiveLog:
     def _heartbeat(self, stop: threading.Event) -> None:
         while not stop.wait(5):
             if time.time() - self._last >= HEARTBEAT_S:
+                size = f", about {self._think_tokens:,} tokens so far" if self._think_tokens else ""
                 self._print(f"still working… nothing new for {mmss(time.time() - self._last)} "
-                            f"({self.who} is probably thinking)")
+                            f"({self.who} is {'thinking' + size if self._think_tokens else 'probably thinking'})")
 
     def emit(self, kind: str, **data: Any) -> None:
         if kind == "round_start":
@@ -159,6 +163,14 @@ class LiveLog:
         """Forward the readable parts of an editor CLI event (Codex `exec --json` or Claude Code stream-json)."""
         if not isinstance(ev, dict):
             return
+        if ev.get("type") == "system" and ev.get("subtype") == "thinking_tokens":  # Claude Code, while it thinks
+            self._think_tokens = int(ev.get("estimated_tokens") or 0)
+            if time.time() - self._think_at >= THINKING_EVERY_S:  # throttled: keeps the round "live" in the app
+                self._think_at = time.time()
+                self.emit("thinking", tokens=self._think_tokens)
+            return
+        if ev.get("type") == "assistant":
+            self._think_tokens = None  # a new message or tool call ends the stretch
         if ev.get("type") == "system" and ev.get("subtype") == "init":
             tools = ev.get("tools") or []
             self._print(f"session started: model {ev.get('model')}, {len(tools)} tools "

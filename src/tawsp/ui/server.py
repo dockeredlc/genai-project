@@ -8,6 +8,7 @@ of the frozen recipe. It never reads Codex or Claude login files.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import threading
@@ -64,22 +65,28 @@ SKIP_DIRS = {"snapshots", "proposals", "__pycache__", "data", "cache"}
 LIVE_FRESH_S = 180.0
 
 
-_KEPT: dict[str, tuple[float, bool | None]] = {}
+_KEPT: dict[str, tuple[float, bool | None, str | None]] = {}
 
 
-def _kept(p: Path) -> bool | None:
-    """Whether a round kept an edit (None: no outcome yet); re-read only when the file changes."""
+def _outcome(p: Path) -> tuple[bool | None, str | None]:
+    """Whether a round kept an edit (None: no outcome yet) and, for a Part 3 round, its kind ("scheduled" or "alarm",
+    a round the watcher called); re-read only when the file changes."""
     try:
         m = p.stat().st_mtime
     except OSError:
-        return None
+        return None, None
     hit = _KEPT.get(str(p))
     if hit and hit[0] == m:
-        return hit[1]
+        return hit[1], hit[2]
     rnd = _read_json(p)
     kept = bool(rnd.get("accepted_edit")) if isinstance(rnd, dict) else None
-    _KEPT[str(p)] = (m, kept)
-    return kept
+    kind = rnd.get("kind") if isinstance(rnd, dict) and rnd.get("steer") else None
+    _KEPT[str(p)] = (m, kept, kind)
+    return kept, kind
+
+
+def _kept(p: Path) -> bool | None:
+    return _outcome(p)[0]
 
 
 def _read_json(p: Path) -> Any:
@@ -87,6 +94,10 @@ def _read_json(p: Path) -> Any:
         return json.loads(p.read_text())
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def _read_jsonl(p: Path) -> list[dict[str, Any]]:
+    return [e for e in _read_live(p) if isinstance(e, dict)]
 
 
 def _read_live(p: Path) -> list[dict[str, Any]]:
@@ -207,9 +218,10 @@ class State:
         failed = "_failed" in parts
         study = parts[0] if parts else ""
         group = "/".join(p for p in parts[1:] if not p.startswith(("seed_", "step_")) and p not in ("rounds", "_failed"))
-        kept = _kept(d / "round.json")  # the judge's outcome, when there is one: was an edit kept?
+        kept, kind = _outcome(d / "round.json")  # the outcome, when there is one: was an edit kept (a push, in Part 3)?
         return {"id": rel.as_posix(), "study": study, "group": group or "-", "seed": seed, "step": step,
-                "mtime": mtime, "status": self._status(d, mtime, failed), "backend": self._backend(d), "kept": kept}
+                "mtime": mtime, "status": self._status(d, mtime, failed), "backend": self._backend(d), "kept": kept,
+                "extra": kind == "alarm"}
 
     @staticmethod
     def _status(d: Path, mtime: float, failed: bool) -> str:
@@ -267,12 +279,113 @@ class State:
         else:
             events, source = self._reconstruct(wl, tr), "archive"
         meta = (tr or {}).get("meta") if isinstance(tr, dict) else None
+        start = next((e for e in events if e.get("kind") == "round_start"), {})
+        steer = bool((isinstance(rnd, dict) and rnd.get("steer")) or start.get("steer"))
         return {"id": rid, "info": self._describe(d), "events": events, "source": source, "round": rnd,
+                "steer": steer, "prompt": self._prompt(events, tr, steer),
+                "run": self._steer_run(d, rnd, start) if steer else None,
                 "budgets": (wl or {}).get("budgets") if isinstance(wl, dict) else None,
                 "candidates": (wl or {}).get("candidates") if isinstance(wl, dict) else None,
                 "finish_note": (wl or {}).get("finish_note") if isinstance(wl, dict) else None,
                 "meta": {k: meta.get(k) for k in ("backend", "model", "effort", "codex_version", "stop", "error",
                                                     "wall_seconds", "totals")} if isinstance(meta, dict) else None}
+
+    @staticmethod
+    def _prompt(events: list[dict[str, Any]], tr: Any, steer: bool) -> dict[str, Any] | None:
+        """Exactly what the editor was given: its instructions, the round's first message and its tools (from the live
+        log while a round runs, else from the archived transcript). Part 3 paragraphs are marked."""
+        ev = next((e for e in events if e.get("kind") == "prompt"), None)
+        src = ev if ev is not None else (tr if isinstance(tr, dict) else {})
+        system, brief = src.get("system"), src.get("brief")
+        if not isinstance(system, str) or not isinstance(brief, str):
+            return None
+        tools = [{"name": t.get("name"), "description": t.get("description")} for t in src.get("tools") or [] if isinstance(t, dict)]
+        sigs: list[str] = []
+        if steer:
+            try:
+                from ..editor.prompts import steer_signatures
+
+                sigs = steer_signatures()
+            except Exception:  # noqa: BLE001 - marks are a convenience
+                sigs = []
+        paras = [{"text": x, "part3": any(g in x for g in sigs)} for x in system.split("\n\n")]
+        try:
+            from ..editor.workspace import STEER_OFF_TOOLS
+
+            off = list(STEER_OFF_TOOLS) if steer else []
+        except Exception:  # noqa: BLE001
+            off = []
+        return {"system": system, "brief": brief, "paragraphs": paras, "tools": tools, "off_tools": off}
+
+    def _steer_run(self, d: Path, rnd: Any, start: dict[str, Any]) -> dict[str, Any] | None:
+        """Part 3: the run a round belongs to, for the round page: its training-loss curve (what the editor reads), its
+        rounds so far and still to come, and, for us only, its held-out lead over plain AdamW on the same seed."""
+        run_dir = d.parent.parent if d.parent.name == "rounds" else None
+        if run_dir is None or not (run_dir / "config.json").exists():
+            return None
+        conf = (_read_json(run_dir / "config.json") or {}).get("config") or {}
+        T = int((conf.get("train") or {}).get("total_steps") or 0)
+        every = int((conf.get("steer") or {}).get("every") or 0)
+        rows = _read_jsonl(run_dir / "metrics.jsonl")
+        curve, last = [], {}
+        for r in rows:
+            if r.get("phase") != "post_round" and r.get("train_loss_recent") is not None:
+                curve.append([int(r["step"]), float(r["train_loss_recent"])])
+            if r.get("audit_nll") is not None:
+                last[int(r["step"])] = float(r["audit_nll"])  # the value after a push replaces the one before it
+        seed_dir = run_dir.name
+        lead: list[list[float]] = []
+        plain: list[list[float]] = []  # plain AdamW's training loss on the same seed (for us; the editor never sees it)
+        plain_audit: list[list[float]] = []  # plain AdamW's held-out loss (for us)
+        for ref in (run_dir.parent.parent / "adamw" / seed_dir, self.runs / "wt2_part3_ceiling" / "adamw" / seed_dir):
+            arows = _read_jsonl(ref / "metrics.jsonl")
+            a = {int(r["step"]): float(r["audit_nll"]) for r in arows if r.get("audit_nll") is not None and r.get("phase") != "post_round"}
+            if a and max(a) == T:
+                lead = [[st, (1.0 - math.exp(v - a[st])) * 100.0] for st, v in sorted(last.items()) if st in a]
+                plain = [[int(r["step"]), float(r["train_loss_recent"])] for r in arows
+                         if r.get("phase") != "post_round" and r.get("train_loss_recent") is not None]
+                plain_audit = [[st, v] for st, v in sorted(a.items())]
+                break
+        rounds = []
+        for f in sorted(run_dir.glob("rounds/step_*/round.json"), key=lambda q: int(q.parent.name.split("_")[1])):
+            r = _read_json(f) or {}
+            if not r.get("steer"):
+                continue
+            al = r.get("alarm") or {}
+            rounds.append({"step": int(r.get("step", 0)), "kind": r.get("kind"), "pushed": bool(r.get("pushed")),
+                           "n": len(r.get("matrices") or []), "max_share": r.get("max_share_of_cap"),
+                           "rise": al.get("rise"), "id": f.parent.relative_to(self.runs).as_posix()})
+        done = {r["step"] for r in rounds}
+        for q in run_dir.glob("rounds/step_*"):
+            st = int(q.name.split("_")[1].split("-")[0]) if q.name.split("_")[1].split("-")[0].isdigit() else None
+            if st is not None and st not in done and not (q / "round.json").exists():
+                rounds.append({"step": st, "kind": "live", "pushed": False, "n": 0, "max_share": None, "rise": None,
+                               "id": q.relative_to(self.runs).as_posix()})
+                done.add(st)
+        now = max([c[0] for c in curve] + [r["step"] for r in rounds] + [0])
+        future = [st for st in range(every, T, every) if st > now and st not in done] if every else []
+        rounds.sort(key=lambda r: r["step"])
+        return {"T": T, "every": every, "rho": (conf.get("edit") or {}).get("rho"), "now": now, "curve": curve, "lead": lead, "plain_curve": plain,
+                "audit": [[st, v] for st, v in sorted(last.items())] if plain_audit else [], "plain_audit": plain_audit,
+                "rounds": rounds, "future": future, "passes": self._passes(run_dir, T), "done": (run_dir / "summary.json").exists()}
+
+    @staticmethod
+    def _passes(run_dir: Path, T: int = 0) -> list[int]:
+        """Updates at which a new pass over the training text begins, as the round notes state them."""
+        import re
+
+        for f in sorted(run_dir.glob("rounds/step_*/editor_transcript.json")) + sorted(run_dir.glob("rounds/step_*/live.jsonl")):
+            try:
+                text = f.read_text(errors="replace")
+            except OSError:
+                continue
+            m = re.search(r"a new pass over it begins about every \d+ updates \(at updates ([0-9, ]+)\)", text)
+            if m:
+                return [int(x) for x in m.group(1).split(",") if x.strip().isdigit()]
+            m = re.search(r"a new pass over it begins about every (\d+) updates", text)  # notes that hide the run's length
+            if m and int(m.group(1)) > 0 and T > 0:
+                return list(range(int(m.group(1)), T + 1, int(m.group(1))))
+        return []
 
     @staticmethod
     def _reconstruct(wl: Any, tr: Any) -> list[dict[str, Any]]:
@@ -407,8 +520,12 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         try:
-            if u.path in ("/", "/index.html"):
+            if u.path in ("/", "/simple"):  # the front page: what runs now, what we found, what is next
+                self._send(200, (HERE / "simple.html").read_bytes(), "text/html; charset=utf-8")
+            elif u.path in ("/full", "/index.html"):  # the detailed page (every step, rounds, jobs, sharing)
                 self._send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
+            elif u.path == "/api/simple" and self.plan is not None:
+                self._json(self.plan.simple())
             elif u.path == "/api/state":
                 self._json({"editor": self.state.editor(), "rounds": self.state.round_dirs(), "usage": self.state.usage(),
                             "now": time.time(), "plan_available": self.plan is not None, **_ui_version()})

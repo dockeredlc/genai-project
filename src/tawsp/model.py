@@ -14,6 +14,7 @@ head, biases and LayerNorm parameters are never editable.
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections import OrderedDict
 from typing import Any
@@ -66,12 +67,16 @@ class CausalSelfAttention(nn.Module):
         self.resid_drop = nn.Dropout(cfg.dropout)
         mask = torch.tril(torch.ones(cfg.n_positions, cfg.n_positions, dtype=torch.bool))
         self.register_buffer("causal_mask", mask, persistent=False)
+        self.sdpa = getattr(cfg, "attention", "manual") == "sdpa"
 
     def forward(self, x: torch.Tensor, cache: dict[str, Any] | None = None, prefix: str = "") -> torch.Tensor:
         B, T, C = x.shape
         q = self.q(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
         k = self.k(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
         v = self.v(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+        if self.sdpa and cache is None:  # Part 4: the fused kernel (the written-out path below stays for the probes)
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=self.attn_drop.p if self.training else 0.0)
+            return self.resid_drop(self.o(y.transpose(1, 2).contiguous().view(B, T, C)))
         att = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
         att = att.masked_fill(~self.causal_mask[:T, :T], float("-inf"))
         att = torch.softmax(att, dim=-1)
@@ -122,7 +127,14 @@ class GPT(nn.Module):
         self.drop = nn.Dropout(cfg.dropout)
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
         self.ln_f = nn.LayerNorm(cfg.d_model, eps=cfg.layer_norm_eps)
+        # Part 4: bfloat16 autocast on CUDA (set by the trainer from train.precision); None = plain float32
+        self.amp_dtype: torch.dtype | None = None
         self.reset_parameters()
+
+    def _amp(self, idx: torch.Tensor) -> Any:
+        if self.amp_dtype is None or idx.device.type != "cuda":
+            return contextlib.nullcontext()
+        return torch.autocast(device_type="cuda", dtype=self.amp_dtype)
 
     # ------------------------------------------------------------------ init
     @torch.no_grad()
@@ -161,7 +173,8 @@ class GPT(nn.Module):
 
     def forward(self, idx: torch.Tensor) -> torch.Tensor:
         """Logits for every position (B, T, V); output head tied to ``wte``."""
-        return self.hidden(idx) @ self.wte.weight.t()
+        with self._amp(idx):
+            return self.hidden(idx) @ self.wte.weight.t()
 
     def loss_sum(self, idx: torch.Tensor) -> tuple[torch.Tensor, int]:
         """Summed next-token NLL over a block batch, HF convention.
@@ -169,25 +182,28 @@ class GPT(nn.Module):
         As in HF ``GPT2LMHeadModel`` with ``labels = input_ids``, position j predicts
         token j+1, so a block of length L contributes L-1 predictions.
         """
-        h = self.hidden(idx)[:, :-1]
-        logits = h @ self.wte.weight.t()
-        targets = idx[:, 1:]
-        loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1), reduction="sum")
+        with self._amp(idx):
+            h = self.hidden(idx)[:, :-1]
+            logits = h @ self.wte.weight.t()
+            targets = idx[:, 1:]
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), targets.reshape(-1), reduction="sum")
         return loss, targets.numel()
 
     def loss_per_sequence(self, idx: torch.Tensor) -> torch.Tensor:
         """Summed next-token NLL of each sequence, shape (B,)."""
-        h = self.hidden(idx)[:, :-1]
-        logits = h @ self.wte.weight.t()
-        nll = F.cross_entropy(logits.reshape(-1, logits.size(-1)), idx[:, 1:].reshape(-1), reduction="none")
+        with self._amp(idx):
+            h = self.hidden(idx)[:, :-1]
+            logits = h @ self.wte.weight.t()
+            nll = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), idx[:, 1:].reshape(-1), reduction="none")
         return nll.view(idx.shape[0], -1).sum(1)
 
     @torch.no_grad()
     def forward_with_cache(self, idx: torch.Tensor) -> tuple[torch.Tensor, dict[str, Any]]:
         cache: dict[str, Any] = {}
-        h = self.hidden(idx, cache)[:, :-1]
-        logits = h @ self.wte.weight.t()
-        loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), idx[:, 1:].reshape(-1))
+        with self._amp(idx):
+            h = self.hidden(idx, cache)[:, :-1]
+            logits = h @ self.wte.weight.t()
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), idx[:, 1:].reshape(-1))
         return loss, cache
 
 
@@ -223,7 +239,13 @@ def editable_matrices(model: GPT) -> "OrderedDict[str, nn.Parameter]":
     return out
 
 
+# Part 3 (Claude steering, steer.positions): the learned position embeddings the student uses (rows 0..context-1)
+POSITION_MATRIX = "pos_emb"
+
+
 def matrix_role(name: str) -> str:
+    if name == POSITION_MATRIX:
+        return "learned position embeddings (row p is added to the token embedding at position p)"
     layer, rest = name.split(".", 1)
     return f"layer {layer[1:]} {_ROLES[rest]}"
 

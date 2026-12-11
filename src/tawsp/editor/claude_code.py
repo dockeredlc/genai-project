@@ -102,8 +102,12 @@ class ClaudeCodeEditor:
     def _env() -> dict[str, str]:
         return {k: v for k, v in os.environ.items() if k not in DROP_ENV}
 
-    def _command(self, binary: str, system_text: str, brief: str, mcp_path: Path, tool_names: list[str]) -> list[str]:
+    def _command(self, binary: str, system_text: str, brief: str, mcp_path: Path, tool_names: list[str],
+                 summaries: bool = False) -> list[str]:
         settings = {"disableAllHooks": True, "enabledPlugins": {p: False for p in _user_plugins()}}
+        # Part 3: readable summaries of the thinking. Unattended (-p) runs return it empty otherwise; the
+        # showThinkingSummaries setting is not enough there (checked on Claude Code 2.1.287), the flag is.
+        display = ["--thinking-display", "summarized"] if summaries else []
         return [
             binary, "-p", brief,
             "--system-prompt", system_text,
@@ -113,7 +117,7 @@ class ClaudeCodeEditor:
             "--allowedTools", *[f"mcp__{SERVER}__{n}" for n in tool_names],
             "--model", self.ecfg.model,
             "--effort", self.ecfg.effort,
-            "--output-format", "stream-json", "--verbose",
+            "--output-format", "stream-json", "--verbose", *display,
             "--no-session-persistence",
             "--settings", json.dumps(settings),
         ]
@@ -155,6 +159,9 @@ class ClaudeCodeEditor:
         names = [s["name"] for s in ws.specs]
         allowed = {f"mcp__{SERVER}__{n}" for n in names}
         fingerprint = prompt_fingerprint(system_text, ws.specs)
+        if ws.live is not None:  # for the app: exactly what Claude is given this round (no console line)
+            ws.live.emit("prompt", system=system_text, brief=brief,
+                         tools=[{"name": t["name"], "description": t["description"]} for t in ws.specs])
         token = secrets.token_hex(16)
 
         tmp = Path(tempfile.mkdtemp(prefix="tawsp-cc-"))
@@ -181,7 +188,8 @@ class ClaudeCodeEditor:
         done_at: float | None = None
         offset, pending = 0, b""
         with open(out_path, "wb") as fout, open(err_path, "wb") as ferr:
-            proc = subprocess.Popen(self._command(binary, system_text, brief, mcp_path, names), cwd=cwd,
+            proc = subprocess.Popen(self._command(binary, system_text, brief, mcp_path, names,
+                                                  summaries=bool(getattr(ws, "steer", False))), cwd=cwd,
                                     stdin=subprocess.DEVNULL, stdout=fout, stderr=ferr, env=self._env())
             try:
                 while True:

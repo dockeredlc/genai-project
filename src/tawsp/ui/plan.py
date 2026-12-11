@@ -34,6 +34,18 @@ P3_PRACTICE = "wt2_part3_practice"  # the first practice study; later ones are w
 P3_CONDS, P3_SEEDS, P3_PRACTICE_SEEDS = ["adamw", "rule_steer", "claude_steer"], [6, 7, 8, 9, 10], [201, 202, 203, 204]
 P3_CAPS, P3_EVERY = [0.1, 0.2, 0.4, 1.0], [500, 250, 100]
 P3_RUN_S = 375.0  # one 2,000-update run on this Mac, without Claude
+# Part 4: GPT-3 Small on FineWeb, run on a Colab GPU (notebooks/part4_colab_A100.ipynb). The page shows what has been copied
+# back into runs/ from MyDrive/tawsp_part4/runs.
+P4_STUDY, P4_CFG, P4_PROTOCOL = "gpt3s_part4", "configs/gpt3s_part4.json", "protocol/frozen_protocol_part4.json"
+P4_LR, P4_PRACTICE, P4_PRACTICE_SEED = "gpt3s_part4_lr", "gpt3s_part4_practice", 301
+P4_CONDS, P4_SEEDS = ["adamw", "rule_steer", "claude_steer", "adamw_x0.5", "adamw_x1.5", "adamw_x2"], [11, 12, 13]
+P4_CODE = ("src", "scripts/part4.sh", "scripts/drive_sync.py", "configs/gpt3s_part4.json", "configs/gpt3s_part4_t4.json",
+           "notebooks/part4_colab_A100.ipynb", "notebooks/part4_colab_T4.ipynb")
+# the T4 version (one seed, smaller batch): its own study folders and lock, shown instead once any of them exists
+P4_T4_STUDY, P4_T4_CFG, P4_T4_PROTOCOL = "gpt3s_part4_t4", "configs/gpt3s_part4_t4.json", "protocol/frozen_protocol_part4_t4.json"
+# what each Kaggle session runs (scripts/kaggle_part4.py), for "still to come in this session" on the front page
+P4_SESSION_RUNS = {"lr": ["adamw"], "smoke": ["claude_steer"], "practice": ["claude_steer", "rule_steer"],
+                   "test_a": ["claude_steer", "adamw", "adamw_x1.5"], "test_b": ["claude_steer", "rule_steer", "adamw_x2"]}
 EVAL_A = ["adamw", "adamw_matched_tawsp_seconds", "immediate_wsp", "tawsp", "random_lookahead", "gradient_lookahead",
           "jump_lookahead", "jump_immediate"]
 NON_LLM = ["adamw", "random_lookahead", "gradient_lookahead", "jump_lookahead", "jump_immediate"]
@@ -303,6 +315,8 @@ class Plan:
             "part3_test": {"title": "Part 3, step 3: lock it and test on seeds 6–10", "argv": ["bash", "scripts/more_runs.sh"],
                            "env": {"STAGES": "part3_test"}},
             "part3_report": {"title": "Rebuild the Part 3 report", "argv": [tawsp, "steer-report", "--config", P3_CFG]},
+            "part4_bundle": {"title": "Part 4: pack the code for Colab", "argv": ["bash", "scripts/bundle_part4.sh"], "light": True},
+            "part4_report": {"title": "Rebuild the Part 4 report", "argv": [tawsp, "steer-report", "--config", P4_CFG]},
             "report": {"title": "Rebuild the main report", "argv": [tawsp, "report", "--config", cfg]},
             "preview_report": {"title": "Rebuild the preview report",
                                "argv": [tawsp, "report", "--config", cfg, "--set", "study.name=wt2_preview_v2"]},
@@ -558,6 +572,10 @@ class Plan:
                                                 "alarms", "extra_compute_updates_mean", "editor_wall_seconds_mean")}
             for k in ("updates_sooner", "net_updates_sooner", "final_rel_ppl", "updates_sooner_selection_text"):
                 methods[c][k] = stat(m.get(k))
+            pn = m.get("plain_needs")  # Part 4: how many updates plain AdamW needs to match
+            if pn:
+                methods[c]["plain_needs"] = {"speedup_minus_1": stat(pn.get("speedup_minus_1")), "bounds": pn.get("bounds"),
+                                             "updates": pn.get("updates")}
         return {"methods": methods, "claude_vs_rule": stat(rep.get("claude_vs_rule_updates_sooner")) if rep.get("claude_vs_rule_updates_sooner") else None,
                 "watcher": rep.get("watcher_calibration"), "rule": rep.get("rule")}
 
@@ -569,6 +587,43 @@ class Plan:
         if d.exists():
             return "running" if time.time() - _newest(d) < 900 or time.time() - _newest(d / "rounds") < 900 else "partial"
         return "todo"
+
+    def _steer_facts(self, run_dir: Path) -> tuple[list[dict[str, str]], str | None]:
+        """For a running Part 3 Claude run: what is happening now, its last decision, and (for us only) its held-out lead
+        over plain AdamW on the same seed; plus the round to open in Editor rounds."""
+        rdirs = sorted((q for q in run_dir.glob("rounds/step_*") if q.name.split("_", 1)[1].isdigit()), key=lambda q: int(q.name.split("_", 1)[1]))
+        facts: list[dict[str, str]] = []
+        live = next((q for q in reversed(rdirs) if not (q / "round.json").exists()), None)
+        rows = _jsonl(run_dir / "metrics.jsonl")
+        step = int(rows[-1]["step"]) if rows else 0
+        if live is not None:
+            evs = _jsonl(live / "live.jsonl")
+            t0 = next((e.get("t") for e in evs if e.get("kind") == "round_start"), None)
+            secs = (time.time() - t0) if t0 else None
+            looks = sum(1 for e in evs if e.get("kind") == "tool" and e.get("charged_inspection"))
+            facts.append({"label": "Now", "text": f"update {int(live.name.split('_', 1)[1]):,}: Claude is deciding, push or pass"
+                          + (f" ({int(secs // 60)}:{int(secs % 60):02d}, {looks} look{'s' if looks != 1 else ''})" if secs is not None else "")})
+        else:
+            facts.append({"label": "Now", "text": f"training, update {step:,}"})
+        done = [q for q in rdirs if (q / "round.json").exists()]
+        if done:
+            r = _rj(done[-1] / "round.json") or {}
+            extra = " (extra round, watcher)" if r.get("kind") == "alarm" else ""
+            mx = r.get("max_share_of_cap")
+            facts.append({"label": "Last decision", "text": f"update {int(r.get('step', 0)):,}{extra}: " + (
+                f"pushed {len(r.get('matrices') or [])} matrices" + (f", the largest {mx * 100:.0f}% of its cap" if mx is not None else "") if r.get("pushed") else "passed")})
+        aud = {int(x["step"]): float(x["audit_nll"]) for x in rows if _finite(x.get("audit_nll"))}
+        for ref in (run_dir.parent.parent / "adamw" / run_dir.name, self.runs / P3_CEIL / "adamw" / run_dir.name):
+            a = {int(x["step"]): float(x["audit_nll"]) for x in _jsonl(ref / "metrics.jsonl") if _finite(x.get("audit_nll")) and x.get("phase") != "post_round"}
+            common = [k for k in aud if k in a]
+            if common:
+                k = max(common)
+                lead = (1 - math.exp(aud[k] - a[k])) * 100
+                facts.append({"label": "Ahead of plain training" if lead >= 0 else "Behind plain training",
+                              "text": f"{lead:+.2f}% at update {k:,} (held-out; Claude never sees this)"})
+                break
+        rid = os.path.relpath(live if live is not None else done[-1], self.runs) if (live is not None or done) else None
+        return facts, rid
 
     def part3_data(self) -> dict[str, Any]:
         from ..experiments import ceiling_combo_name
@@ -606,7 +661,9 @@ class Plan:
             ceiling_rows = [{"combo": r.get("combo"), "rho": r.get("rho"), "every": r.get("every"), "seeds": r.get("seeds"),
                              "diverged": len(r.get("diverged_seeds") or []), "ends_better": r.get("ends_better"),
                              "updates_sooner": stat(r.get("updates_sooner")), "net": stat(r.get("net_updates_sooner")),
-                             "final_rel_ppl": stat(r.get("final_rel_ppl"))} for r in crep.get("rows") or []]
+                             "final_rel_ppl": stat(r.get("final_rel_ppl")),
+                             "before": stat(r.get("updates_sooner_before_push")) if r.get("updates_sooner_before_push") else None,
+                             "ends_better_before": r.get("ends_better_before_push")} for r in crep.get("rows") or []]
         # step 2: Claude on practice seeds (the newest practice study)
         studies = sorted((d for d in self.runs.glob(P3_PRACTICE + "*") if d.is_dir()), key=_newest)
         pstudy = studies[-1].name if studies else P3_PRACTICE
@@ -617,6 +674,7 @@ class Plan:
             "ceiling": {"cells": cells, "adamw_done": adamw_done, "by_every": by_every, "current": current,
                         "done": adamw_done + sum(by_every.values()), "total": 4 + 16 * len(P3_EVERY),
                         "report": ceiling_rows, "best": (crep or {}).get("best") if isinstance(crep, dict) else None,
+                        "best_before": (crep or {}).get("best_before_push") if isinstance(crep, dict) else None,
                         "watcher": (crep or {}).get("watcher_calibration") if isinstance(crep, dict) else None,
                         "caps": P3_CAPS, "every": P3_EVERY, "seeds": P3_PRACTICE_SEEDS},
             "practice": {"study": pstudy, "studies": [d.name for d in studies], "seeds": P3_PRACTICE_SEEDS,
@@ -626,6 +684,122 @@ class Plan:
                      "report": self._steer_compact(_rj(self.runs / P3_STUDY / "steer_report.json"))},
             "frozen": (self.root / P3_PROTOCOL).exists(),
         }
+
+    def part4_data(self) -> dict[str, Any]:
+        """Part 4 runs on Colab: what has been copied back into runs/ (from MyDrive/tawsp_part4/runs), and the code bundle."""
+        t4 = any((self.runs / (P4_T4_STUDY + suf)).exists() for suf in ("", "_lr", "_practice"))
+        study, cfg_path, prot = (P4_T4_STUDY, P4_T4_CFG, P4_T4_PROTOCOL) if t4 else (P4_STUDY, P4_CFG, P4_PROTOCOL)
+        lr_study, practice = study + "_lr", study + "_practice"
+        cfg4 = _rj(self.root / cfg_path) or {}
+        seeds = list(((cfg4.get("study") or {}).get("eval_seeds")) or P4_SEEDS)
+        conds = [c for c in P4_CONDS if not (t4 and c == "adamw_x0.5")]
+        grid_lrs = list(((cfg4.get("study") or {}).get("lr_grid")) or [])
+        lr_rows = []
+        for lr in grid_lrs:
+            d = self.runs / lr_study / f"lr_{lr!r}" / "adamw" / f"seed_{P4_PRACTICE_SEED}"
+            fin = ((_rj(d / "summary.json") or {}).get("final")) or {}
+            lr_rows.append({"lr": lr, "status": self._p3_cell(d), "sel_ppl": fin.get("sel_ppl"), "audit_ppl": fin.get("audit_ppl")})
+        bundle = self.root / "dist" / "part4_code.zip"
+        newest = 0.0
+        for rel in P4_CODE:
+            q = self.root / rel
+            if q.is_dir():
+                newest = max([newest] + [f.stat().st_mtime for f in q.rglob("*") if f.is_file() and "__pycache__" not in f.parts])
+            elif q.exists():
+                newest = max(newest, q.stat().st_mtime)
+        b_mtime = bundle.stat().st_mtime if bundle.exists() else None
+        lr_now = (cfg4.get("optim") or {}).get("lr")
+        live = self._p4_live().view(lambda s: self._p4_plain(study, lr_now, s)) if t4 else None
+        return {
+            "live": live,
+            "settings": {"lr": (cfg4.get("optim") or {}).get("lr"), "lr_grid": grid_lrs,
+                         "every": (cfg4.get("steer") or {}).get("every"), "total_steps": (cfg4.get("train") or {}).get("total_steps")},
+            "variant": "t4" if t4 else "a100", "study": study,
+            "lr": {"rows": lr_rows, "choice": _rj(self.runs / lr_study / "choice.json"), "seed": P4_PRACTICE_SEED},
+            "practice": {"grid": self.grid(practice, ["rule_steer", "claude_steer"], [P4_PRACTICE_SEED]),
+                         "seeds": [P4_PRACTICE_SEED],
+                         "report": self._steer_compact(_rj(self.runs / practice / "steer_report.json"))},
+            "test": {"grid": self.grid(study, conds, seeds), "conds": conds, "seeds": seeds,
+                     "report": self._steer_compact(_rj(self.runs / study / "steer_report.json"))},
+            "frozen": (self.root / prot).exists(),
+            "bundle": {"exists": bundle.exists(), "mtime": b_mtime, "stale": bool(b_mtime is None or newest > b_mtime)},
+        }
+
+    def simple(self) -> dict[str, Any]:
+        """The app's front page (simple.html): what runs now, what we found so far, what comes next. Short on purpose:
+        the detailed page (/full) keeps everything else."""
+        p4 = self.part4_data()
+        found: list[dict[str, str]] = []
+        core = (_rj(self.runs / self.study / "report.json") or {}).get("experiment_a") or {}
+        vs = {r.get("condition"): (r.get("vs_baseline") or {}) for r in core.get("rows") or []}
+        if _finite((vs.get("tawsp") or {}).get("rel_ppl_improvement_mean")):
+            cl, jp = vs["tawsp"], vs.get("jump_lookahead") or {}
+            jtxt = (f" The simple jump rule did a little better: {jp['rel_ppl_improvement_mean'] * 100:.2f}% lower, on "
+                    f"{jp.get('n_positive')} of {jp.get('n')} seeds." if _finite(jp.get("rel_ppl_improvement_mean")) else "")
+            found.append({"part": "Part 1", "what": "Tiny model. Claude suggests weight edits; a judge keeps the best one.",
+                          "result": f"Claude ended level with plain AdamW: {cl['rel_ppl_improvement_mean'] * 100:.2f}% lower "
+                                    f"perplexity, better on {cl.get('n_positive')} of {cl.get('n')} seeds.{jtxt}"})
+        m3 = (_rj(self.runs / P3_STUDY / "steer_report.json") or {}).get("methods") or {}
+        us, fr = (m3.get("claude_steer") or {}).get("updates_sooner") or {}, (m3.get("claude_steer") or {}).get("final_rel_ppl") or {}
+        if _finite(us.get("mean")):
+            rus = ((m3.get("rule_steer") or {}).get("updates_sooner") or {}).get("mean")
+            found.append({"part": "Part 3", "what": "Same tiny model. Claude steers training: one edit every 250 updates, always kept.",
+                          "result": f"Claude got to plain AdamW's final quality {us['mean']:,.0f} updates sooner (out of 2,000)"
+                                    + (f" and ended {fr['mean'] * 100:.1f}% lower in perplexity" if _finite(fr.get("mean")) else "")
+                                    + f", on {us.get('n_positive')} of {us.get('n')} seeds."
+                                    + (f" The jump rule: {rus:,.0f} updates sooner." if _finite(rus) else "")})
+        L = p4.get("live") or {}
+        running = L.get("status") in ("running", "queued") and not L.get("over")
+        t_rep, p_rep = (p4.get("test") or {}).get("report"), (p4.get("practice") or {}).get("report")
+        pn = (((t_rep or {}).get("methods") or {}).get("claude_steer") or {}).get("plain_needs") or {}
+        sp = (pn.get("speedup_minus_1") or {}).get("mean")
+        pm = (p_rep or {}).get("methods") or {}
+        p_us = lambda c: ((pm.get(c) or {}).get("updates_sooner") or {}).get("mean")  # noqa: E731
+        lr = (p4.get("settings") or {}).get("lr")
+        if _finite(sp):
+            r4 = f"On the test seed, plain AdamW needs {1 + sp:.2f} times the updates to match Claude."
+        elif _finite(p_us("claude_steer")):
+            r4 = (f"Practice (seed 301): Claude got to plain AdamW's final quality {p_us('claude_steer'):,.0f} updates sooner"
+                  + (f"; the jump rule {p_us('rule_steer'):,.0f}." if _finite(p_us("rule_steer")) else "."))
+        else:
+            r4 = (f"Learning rate picked ({lr}). " if lr else "") + ("Practice is running now." if running and L.get("session") == "practice"
+                                                                     else "Practice comes next.")
+        found.append({"part": "Part 4", "what": "GPT-3 Small (125 million weights) on web text, the GPT-3 recipe, on Kaggle. Same steering as Part 3.",
+                      "result": r4})
+        if _finite(sp):
+            nxt = "Write it up: the analysis, the poster (due Dec 2) and the final report (due Dec 10)."
+        elif p4.get("frozen"):
+            nxt = "The test on Kaggle (two sessions, about 11 hours), then the report."
+        elif running and L.get("session") == "practice":
+            nxt = "When practice ends, we look at it together. Then we lock the settings and run the test seed on Kaggle (two sessions, about 11 hours)."
+        elif p_rep:
+            nxt = "Look at practice together, then lock the settings and run the test seed."
+        else:
+            nxt = "Practice on Kaggle: Claude, then the jump rule, on seed 301."
+        return {"now": time.time(), "live": L or None, "found": found, "next": nxt, "session_runs": P4_SESSION_RUNS}
+
+    def _p4_live(self) -> Any:
+        """The running Kaggle session's log, streamed to this Mac (src/tawsp/ui/kaggle_live.py); started on first use."""
+        if getattr(self, "_klive", None) is None:
+            from .kaggle_live import KaggleLive
+
+            self._klive = KaggleLive(self.root)
+            self._klive.start()
+        return self._klive
+
+    def _p4_plain(self, study: str, lr: Any, seed: int) -> dict[str, Any] | None:
+        """Plain AdamW's held-out curve on a seed from runs/ (the test's own run, else the learning-rate check's run at the
+        chosen rate): perplexity on the selection text every 50 updates, the number every run prints as it goes."""
+        cands = [(self.runs / study / "adamw" / f"seed_{seed}", "the test's plain AdamW run")]
+        if lr is not None:
+            cands.append((self.runs / f"{study}_lr" / f"lr_{lr!r}" / "adamw" / f"seed_{seed}",
+                          f"plain AdamW from the learning-rate check (peak rate {lr})"))
+        for d, src in cands:
+            pts = [[int(r["step"]), math.exp(min(float(r["sel_nll"]), 50.0))] for r in _jsonl(d / "metrics.jsonl")
+                   if _finite(r.get("sel_nll")) and isinstance(r.get("step"), int)]
+            if pts:
+                return {"points": pts, "source": src, "finished": (d / "summary.json").exists()}
+        return None
 
     def report(self, study: str) -> dict[str, Any] | None:
         path = self.runs / study / "report.json"
@@ -974,6 +1148,10 @@ class Plan:
                        cadence="a progress point every 50 updates; each Claude round takes a minute or two")
             out["now"] = (f"Claude, practice seed {cur[0]}: update {cur[1]['step']:,} of 2,000 · {cur[2]} rounds done" if cur
                           else "Writing the practice report" if all(i["state"] == "done" for i in items) else "Getting ready")
+            if cur:
+                out["facts"], rid = self._steer_facts(self.runs / pr["study"] / "claude_steer" / f"seed_{cur[0]}")
+                if rid:
+                    out["round_id"] = rid
             if (self.runs / pr["study"]).exists():
                 newest = max(newest, _newest(self.runs / pr["study"]))
         elif key in ("part3_test", "part3_report"):
@@ -992,6 +1170,10 @@ class Plan:
                 out["now"] = f"{COND_LABEL.get(cur[0], cur[0])}, seed {cur[1]}: update {prog['step']:,} of 2,000"
                 if prog["rate"]:
                     out["eta_current_s"] = (2000 - prog["step"]) * prog["rate"]
+                if cur[0] == "claude_steer":
+                    out["facts"], rid = self._steer_facts(self.runs / P3_STUDY / "claude_steer" / f"seed_{cur[1]}")
+                    if rid:
+                        out["round_id"] = rid
             else:
                 out["now"] = ("Locking the settings, then the runs" if not (self.root / P3_PROTOCOL).exists()
                               else "Writing the report" if all(i["state"] == "done" for i in items) else "Working (see the console)")
@@ -1089,6 +1271,7 @@ class Plan:
             full_pools = {k: v for k, v in self.pools(FULL_STUDY, full_seeds).items() if k.split("|")[0] in FULL_POOLS}
             full_frozen = (self.root / FULL_PROTOCOL).exists()
             p3 = self.part3_data()
+            p4 = self.part4_data()
             freeze = self.freeze_data()
             test = self.test_data()
 
@@ -1175,6 +1358,15 @@ class Plan:
                  else f"Step 2 (Claude, practice): {pr_done} of {len(pr3['grid'])} seeds" if pr_done or pr3["report"]
                  else f"Step 1 (the rule alone): {c3['done']} of {c3['total']} runs" if c3["done"] else "Not started"),
                 progress=[c3["done"] + pr_done + t_done, c3["total"] + len(pr3["grid"]) + t_tot])
+            l_done = sum(r["status"] == "done" for r in p4["lr"]["rows"])
+            pr4_done = sum(v["status"] == "done" for v in p4["practice"]["grid"].values())
+            t4_done, t4_tot = count(p4["test"]["grid"])
+            put("part4", "running" if run_key == "part4_report" else "done" if p4["test"]["report"] and t4_done == t4_tot else "ready",
+                (f"Test: {t4_done} of {t4_tot} runs copied back from Colab" if p4["frozen"] or t4_done
+                 else f"Step 2 (practice): {pr4_done} of 2 runs" if pr4_done
+                 else f"Step 1 (learning rate): {l_done} of {len(p4['lr']['rows'])} runs" if l_done
+                 else "Runs on Colab; nothing copied back yet"),
+                progress=[l_done + pr4_done + t4_done, len(p4["lr"]["rows"]) + 2 + t4_tot])
             man = prog.get("manual") or {}
             put("analysis", "done" if (man.get("analysis") or {}).get("done") else "ready" if core_rep else "blocked",
                 "Report ready to analyse" if core_rep else "Waits for the core report")
@@ -1192,6 +1384,7 @@ class Plan:
                     "full": {"grid": full_grid, "pools": full_pools, "report": full_rep, "conds": EVAL_A, "seeds": full_seeds, "pool_names": FULL_POOLS,
                              "frozen": full_frozen, "total_steps": 14000},
                     "part3": p3,
+                    "part4": p4,
                     "freeze": freeze, "test": test, "config": {"lr": (cfg.get("optim") or {}).get("lr"), "editor": cfg.get("editor") or {}},
                     "recipe": self.recipe(),
                     "jobs": list(reversed(self.jobs.jobs[-30:])), "running": running, "light_running": light_running,
